@@ -29,3 +29,6 @@ test-resume.js
 
 # Electron dist cache
 node_modules/electron/dist/electron.exe.bak
+
+# Local debug-build shortcut (created by build-debug.cmd)
+/cue (debug).lnk

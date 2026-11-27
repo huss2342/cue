@@ -21,6 +21,15 @@ call npx --no-install electron-builder --win dir --x64 ^
   -c.directories.output=dist/debug || goto :fail
 
 echo [cue] Done: dist\debug\win-unpacked\cue.exe
+
+rem Shortcut next to this script so the debug app is one click to reopen.
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%~dp0cue (debug).lnk');" ^
+  "$s.TargetPath = '%~dp0dist\debug\win-unpacked\cue.exe';" ^
+  "$s.WorkingDirectory = '%~dp0dist\debug\win-unpacked';" ^
+  "$s.IconLocation = '%~dp0dist\debug\win-unpacked\cue.exe,0';" ^
+  "$s.Save()" || echo [cue] Warning: could not create the shortcut.
+
 start "" "dist\debug\win-unpacked\cue.exe"
 exit /b 0
 

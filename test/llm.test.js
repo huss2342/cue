@@ -30,6 +30,7 @@ const {
   createLLM,
   formatProviderErrorMessage,
   isQuotaError,
+  isRateLimitError,
   normalizeAzureBaseURL,
   normalizeOllamaBaseURL,
   CURRENT_GEMINI_DEFAULT,
@@ -325,9 +326,80 @@ test('formatProviderErrorMessage: an unrecognized error passes its raw message t
 });
 
 test('isQuotaError: agrees with formatProviderErrorMessage on what counts as quota', () => {
-  assert.equal(isQuotaError(geminiApiError({ status: 429, body: {} })), true);
+  // A 429 whose body says nothing about quota is a rate limit, not exhaustion:
+  // classifying it as quota purely because the status was 429 produced a false
+  // "free-tier quota exhausted" message on accounts that had plenty of credit.
+  assert.equal(isQuotaError(geminiApiError({ status: 429, body: {} })), false);
+  assert.equal(isRateLimitError(geminiApiError({ status: 429, body: {} })), true);
+  assert.equal(isQuotaError(geminiApiError({ status: 429, body: { error: { status: 'RESOURCE_EXHAUSTED' } } })), true);
   assert.equal(isQuotaError(geminiApiError({ status: 404, body: {} })), false);
   assert.equal(isQuotaError(new Error('insufficient_quota')), true);
+});
+
+// ---- Genuine rate limit vs. quota exhaustion ---------------------------------
+// A plain per-minute/RPM rate limit is NOT an account-exhaustion signal and must
+// not be reported as "free-tier quota exhausted". Anthropic has no quota concept
+// at all: every Anthropic 429 is a rate_limit_error.
+
+function anthropicRateLimitError() {
+  // Shape matches @anthropic-ai/sdk's RateLimitError: status 429, with error.error
+  // holding the parsed {type:'error', error:{type:'rate_limit_error', ...}} envelope.
+  const body = { type: 'error', error: { type: 'rate_limit_error', message: 'Number of request tokens has exceeded your per-minute rate limit.' } };
+  const e = new Error(`429 ${JSON.stringify(body)}`);
+  e.status = 429;
+  e.error = body;
+  return e;
+}
+
+function openaiRateLimitExceededError() {
+  // Shape matches the openai SDK's APIError for an RPM burst: code
+  // 'rate_limit_exceeded', NOT 'insufficient_quota'.
+  const body = { message: 'Rate limit reached for gpt-4o-mini on requests per min (RPM): Limit 3, Used 3, Requested 1.', type: 'requests', code: 'rate_limit_exceeded' };
+  const e = new Error(`429 ${JSON.stringify({ error: body })}`);
+  e.status = 429;
+  e.code = 'rate_limit_exceeded';
+  e.error = body;
+  return e;
+}
+
+test('isQuotaError: an Anthropic rate_limit_error is not quota', () => {
+  assert.equal(isQuotaError(anthropicRateLimitError()), false);
+});
+
+test('isQuotaError: an OpenAI rate_limit_exceeded burst is not quota', () => {
+  assert.equal(isQuotaError(openaiRateLimitExceededError()), false);
+});
+
+test('formatProviderErrorMessage: rate limits get their own message, never "quota exhausted"', () => {
+  for (const [error, provider] of [[anthropicRateLimitError(), 'anthropic'], [openaiRateLimitExceededError(), 'openai']]) {
+    const message = formatProviderErrorMessage(error, provider);
+    assert.doesNotMatch(message, /free-tier quota exhausted/i);
+    assert.match(message, /rate-limiting/i);
+  }
+});
+
+test('formatProviderErrorMessage: a genuine OpenAI insufficient_quota error still shows quota-exhausted', () => {
+  const body = { message: 'You exceeded your current quota, please check your plan and billing details.', type: 'insufficient_quota', code: 'insufficient_quota' };
+  const e = new Error(`429 ${JSON.stringify({ error: body })}`);
+  e.status = 429;
+  e.code = 'insufficient_quota';
+  e.error = body;
+  assert.match(formatProviderErrorMessage(e, 'openai'), /OpenAI free-tier quota exhausted/);
+});
+
+test('formatProviderErrorMessage: a bare 429 with no upstream body is a rate limit, not quota exhaustion', () => {
+  const message = formatProviderErrorMessage({ status: 429 }, 'gemini');
+  assert.doesNotMatch(message, /free-tier quota exhausted/i);
+  assert.match(message, /rate-limiting/i);
+  assert.equal(isQuotaError({ status: 429 }), false);
+});
+
+test('isRateLimitError: a genuine quota error is never also a rate limit, and non-429s are neither', () => {
+  const quota = new Error('429 You exceeded your current quota, please check your plan and billing details.');
+  assert.equal(isQuotaError(quota), true);
+  assert.equal(isRateLimitError(quota), false);
+  assert.equal(isRateLimitError(new Error('socket hang up')), false);
+  assert.equal(isRateLimitError(geminiApiError({ status: 404, body: {} })), false);
 });
 
 // ---- Gemini model selection / self-healing migration -----------------------
