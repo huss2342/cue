@@ -22,13 +22,20 @@ call npx --no-install electron-builder --win dir --x64 ^
 
 echo [cue] Done: dist\debug\win-unpacked\cue.exe
 
-rem Shortcut next to this script so the debug app is one click to reopen.
+rem Shortcuts: one next to this script, one in the Start menu (so searching
+rem "cue" in Start finds the debug build).
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%~dp0cue (debug).lnk');" ^
-  "$s.TargetPath = '%~dp0dist\debug\win-unpacked\cue.exe';" ^
-  "$s.WorkingDirectory = '%~dp0dist\debug\win-unpacked';" ^
-  "$s.IconLocation = '%~dp0dist\debug\win-unpacked\cue.exe,0';" ^
-  "$s.Save()" || echo [cue] Warning: could not create the shortcut.
+  "$shell = New-Object -ComObject WScript.Shell;" ^
+  "$exe = '%~dp0dist\debug\win-unpacked\cue.exe';" ^
+  "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'cue (debug).lnk';" ^
+  "foreach ($path in @('%~dp0cue (debug).lnk', $startMenu)) {" ^
+  "  $s = $shell.CreateShortcut($path);" ^
+  "  $s.TargetPath = $exe;" ^
+  "  $s.WorkingDirectory = Split-Path $exe;" ^
+  "  $s.IconLocation = $exe + ',0';" ^
+  "  $s.Description = 'cue debug build';" ^
+  "  $s.Save()" ^
+  "}" || echo [cue] Warning: could not create the shortcuts.
 
 start "" "dist\debug\win-unpacked\cue.exe"
 exit /b 0

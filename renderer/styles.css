@@ -1933,3 +1933,48 @@ html[data-text-size="large"] .ai-text { font-size: 17px; line-height: 1.72; }
 /* ============================ One cursor everywhere ============================ */
 /* No hover-dependent cursor changes anywhere (drag handle, buttons, text, resize grip). */
 *, *::before, *::after { cursor: default !important; }
+
+/* ============================ Panel fills the window ============================ */
+/* The window is resized through the corner grip, so the panel has to follow the
+   window: it fills the space under the toolbar, the message list takes whatever
+   height is left, and the grip sits on the panel's own bottom-right corner
+   instead of floating in the transparent area far below a shorter panel. */
+#app { padding-bottom: 8px; }
+#toolbar,
+#panel-wrap { width: calc(100vw - 24px); }
+#panel-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#panel-columns {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: stretch;
+}
+#panel-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#messages {
+  flex: 1 1 auto;
+  max-height: none;
+}
+/* History is an overlay drawer: opening it never resizes the panel. */
+#panel-wrap.sidebar-open {
+  width: calc(100vw - 24px);
+  transform: none;
+}
+.resize-grip {
+  right: 13px;
+  bottom: 9px;
+  border-radius: 8px 0 22px 0;
+}

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, globalShortcut, screen, session, desktopCapturer, shell, dialog, systemPreferences } = require('electron');
+const { app, BrowserWindow, ipcMain, globalShortcut, screen, session, desktopCapturer, shell, dialog, systemPreferences, powerMonitor } = require('electron');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const os = require('os');
@@ -344,6 +344,7 @@ function createWindow() {
 
   win.setAlwaysOnTop(true, 'screen-saver', 1);
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  keepOverlayOnTop(win);
   if (isMac && typeof win.setHiddenInMissionControl === 'function') win.setHiddenInMissionControl(true);
 
   win.loadFile(MAIN_RENDERER_PATH);
@@ -412,6 +413,47 @@ function createWindow() {
     windowCollapsed = false;
     persistWindowBoundsNow = () => {};
     win = null;
+  });
+}
+
+// Windows does not keep a topmost window topmost on its own: another app that
+// also asks for HWND_TOPMOST lands above it, and locking, sleeping, a display
+// change or a show after hide can drop cue back into the normal z-order. So the
+// topmost flag is reasserted on every event that can lose it, plus a light
+// periodic moveTop() (SetWindowPos without activation, so it never steals focus).
+const TOPMOST_REASSERT_MS = 1500;
+function keepOverlayOnTop(target) {
+  const reassert = () => {
+    if (!target || target.isDestroyed() || !target.isVisible()) return;
+    if (!target.isAlwaysOnTop()) target.setAlwaysOnTop(true, 'screen-saver', 1);
+    target.moveTop();
+  };
+  const hardReassert = () => {
+    if (!target || target.isDestroyed()) return;
+    // Toggling forces Windows to re-apply WS_EX_TOPMOST even when Electron's
+    // cached state still says the window is on top.
+    target.setAlwaysOnTop(false);
+    target.setAlwaysOnTop(true, 'screen-saver', 1);
+    target.moveTop();
+  };
+  target.on('blur', reassert);
+  target.on('show', hardReassert);
+  target.on('restore', hardReassert);
+  const onDisplayChange = () => hardReassert();
+  screen.on('display-metrics-changed', onDisplayChange);
+  screen.on('display-added', onDisplayChange);
+  screen.on('display-removed', onDisplayChange);
+  const onPowerChange = () => setTimeout(hardReassert, 500);
+  powerMonitor.on('resume', onPowerChange);
+  powerMonitor.on('unlock-screen', onPowerChange);
+  const timer = isWindows ? setInterval(reassert, TOPMOST_REASSERT_MS) : null;
+  target.on('closed', () => {
+    if (timer) clearInterval(timer);
+    screen.removeListener('display-metrics-changed', onDisplayChange);
+    screen.removeListener('display-added', onDisplayChange);
+    screen.removeListener('display-removed', onDisplayChange);
+    powerMonitor.removeListener('resume', onPowerChange);
+    powerMonitor.removeListener('unlock-screen', onPowerChange);
   });
 }
 
