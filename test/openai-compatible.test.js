@@ -17,9 +17,16 @@ test('normalizes whitespace and trailing slashes in a compatible base URL', () =
 test('rejects unsafe or unsupported base URLs', () => {
   assert.throws(() => normalizeBaseUrl('not a URL'), /valid HTTP or HTTPS URL/);
   assert.throws(() => normalizeBaseUrl('ftp://localhost/v1'), /must use HTTP or HTTPS/);
+  assert.throws(() => normalizeBaseUrl('http://api.example.com/v1'), /Remote Base URLs must use HTTPS/);
   assert.throws(() => normalizeBaseUrl('https://user:secret@example.com/v1'), /embedded credentials/);
   assert.throws(() => normalizeBaseUrl('https://example.com/v1?token=secret'), /query string or fragment/);
   assert.throws(() => normalizeBaseUrl('https://example.com/v1#section'), /query string or fragment/);
+});
+
+test('allows insecure HTTP only for loopback development endpoints', () => {
+  assert.equal(normalizeBaseUrl('http://localhost:11434/v1'), 'http://localhost:11434/v1');
+  assert.equal(normalizeBaseUrl('http://127.42.0.1:8080/v1'), 'http://127.42.0.1:8080/v1');
+  assert.equal(normalizeBaseUrl('http://[::1]:8080/v1'), 'http://[::1]:8080/v1');
 });
 
 test('builds SDK options with an explicit API key', () => {

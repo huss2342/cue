@@ -10,7 +10,7 @@ const { AppLinkServer, AppLinkClient } = require('../vendor/app-link');
 const SETTINGS = {
   provider: 'openai',
   smart: true,
-  resumeContext: 'Mann Bellani — Texas A&M, worked at …',
+  resumeText: 'Mann Bellani — Texas A&M, worked at …',
   apiKeys: { openai: 'sk-proj-realkeyvaluehere', anthropic: '', gemini: 'AIzaSyRealKey', nvidia: '' },
   models: { openai: { fast: 'gpt-4o-mini', smart: 'gpt-4o' } },
 };

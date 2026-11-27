@@ -37,6 +37,9 @@ const CONSENT_TIMEOUT_MS = 120_000;
  */
 function askInWindow(win, copy, scope) {
   const id = `consent-${++consentSeq}`;
+  const expectedWebContents = win.webContents;
+  const expectedMainFrame = expectedWebContents.mainFrame;
+  const expectedUrl = expectedMainFrame.url;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -48,7 +51,10 @@ function askInWindow(win, copy, scope) {
       win.removeListener('closed', onClosed);
       resolve(allowed);
     };
-    const onResponse = (_event, payload) => {
+    const onResponse = (event, payload) => {
+      if (!event || event.sender !== expectedWebContents) return;
+      if (!event.senderFrame || event.senderFrame !== expectedMainFrame) return;
+      if (event.senderFrame.url !== expectedUrl) return;
       if (payload && payload.id === id) settle(!!payload.allowed);
     };
     const onClosed = () => settle(false);

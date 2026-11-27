@@ -1,6 +1,13 @@
 const SUPPORTED_BASE_URL_PROTOCOLS = new Set(['http:', 'https:']);
 const OPTIONAL_API_KEY_PLACEHOLDER = 'not-required';
 
+function isLoopbackHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1') return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  return !!(ipv4 && Number(ipv4[1]) === 127 && ipv4.slice(1).every((part) => Number(part) <= 255));
+}
+
 /**
  * Normalize and validate an OpenAI-compatible API base URL.
  *
@@ -24,6 +31,9 @@ function normalizeBaseUrl(value) {
 
   if (!SUPPORTED_BASE_URL_PROTOCOLS.has(parsedUrl.protocol)) {
     throw new Error('Base URL must use HTTP or HTTPS.');
+  }
+  if (parsedUrl.protocol === 'http:' && !isLoopbackHost(parsedUrl.hostname)) {
+    throw new Error('Remote Base URLs must use HTTPS. HTTP is allowed only for localhost or 127.0.0.1.');
   }
   if (parsedUrl.username || parsedUrl.password) {
     throw new Error('Base URL must not contain embedded credentials.');
@@ -60,5 +70,6 @@ function createCompatibleClientOptions(apiKey, baseUrl) {
 module.exports = {
   OPTIONAL_API_KEY_PLACEHOLDER,
   createCompatibleClientOptions,
+  isLoopbackHost,
   normalizeBaseUrl
 };

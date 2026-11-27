@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { CURRENT_GEMINI_DEFAULT } = require('../src/llm');
+const { GEMINI_DEFAULT_MODELS, migrateLegacyGeminiModels } = require('../src/gemini-models');
 
 // Google retired gemini-2.0-flash on 2026-03-03 (deprecated Feb 2026); every
 // request against it 404s with a generic "exception parsing response" body —
@@ -39,6 +40,23 @@ test('store.js default Gemini models match the shared current default', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src/store.js'), 'utf8');
   const match = /gemini:\s*\{\s*fast:\s*'([^']+)',\s*smart:\s*'([^']+)'/.exec(source);
   assert.ok(match, 'could not find the gemini default models block in store.js');
-  assert.equal(match[1], CURRENT_GEMINI_DEFAULT);
-  assert.equal(match[2], CURRENT_GEMINI_DEFAULT);
+  assert.equal(match[1], GEMINI_DEFAULT_MODELS.fast);
+  assert.equal(match[2], GEMINI_DEFAULT_MODELS.smart);
+  assert.equal(CURRENT_GEMINI_DEFAULT, GEMINI_DEFAULT_MODELS.fast);
+});
+
+test('Fast and Smart Gemini defaults are distinct tiers', () => {
+  assert.notEqual(GEMINI_DEFAULT_MODELS.fast, GEMINI_DEFAULT_MODELS.smart);
+});
+
+test('migrateLegacyGeminiModels upgrades only the untouched legacy default pair', () => {
+  assert.deepEqual(
+    migrateLegacyGeminiModels({ fast: 'gemini-2.5-flash', smart: 'gemini-2.5-flash' }),
+    { fast: GEMINI_DEFAULT_MODELS.fast, smart: GEMINI_DEFAULT_MODELS.smart }
+  );
+  // A deliberate choice, even a deprecated one, is never overwritten.
+  assert.equal(migrateLegacyGeminiModels({ fast: 'gemini-2.5-flash', smart: 'gemini-2.5-pro' }), null);
+  assert.equal(migrateLegacyGeminiModels({ fast: 'gemini-2.5-flash-lite', smart: 'gemini-2.5-flash-lite' }), null);
+  assert.equal(migrateLegacyGeminiModels(GEMINI_DEFAULT_MODELS), null);
+  assert.equal(migrateLegacyGeminiModels(undefined), null);
 });

@@ -29,16 +29,22 @@ const canNotarize =
 module.exports = {
   appId: "com.cue.overlay",
   productName: "cue",
-  asar: false,
+  // Package application code into ASAR for faster startup and to prevent
+  // casual mutation of shipped JavaScript. Native Whisper binaries remain in
+  // resources/whisper-runtime and are intentionally outside the archive.
+  asar: true,
   publish: null,
   artifactName: "${productName}-${version}-${os}-${arch}.${ext}",
   // An allowlist, so anything new has to be added here or it simply is not in
   // the shipped app — and the only symptom is a require() that throws at
   // launch, in a build that ran fine from source.
-  files: ["main.js", "preload.js", "src/**/*", "renderer/**/*", "vendor/**/*"],
+  files: ["main.js", "preload.js", "permissions-preload.js", "src/**/*", "renderer/**/*", "vendor/**/*"],
   directories: { buildResources: "build-resources" },
   afterPack: "scripts/after-pack.js",
   mac: {
+    icon: "build-resources/icon.png",
+    // Electron 44 supports macOS 13 and newer.
+    minimumSystemVersion: "13.0",
     target: [{ target: "zip", arch: ["x64", "arm64"] }],
     category: "public.app-category.productivity",
     // With a real cert, let electron-builder discover it and apply the hardened
@@ -62,6 +68,7 @@ module.exports = {
     },
   },
   win: {
+    icon: "build-resources/icon.ico",
     target: [{ target: "nsis", arch: ["x64"] }],
     artifactName: "${productName}-win-${arch}.${ext}",
   },
@@ -74,6 +81,7 @@ module.exports = {
     shortcutName: "cue",
   },
   linux: {
+    icon: "build-resources/icon.png",
     target: [{ target: "AppImage", arch: ["x64", "arm64"] }],
     category: "Utility",
   },

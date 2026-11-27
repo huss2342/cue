@@ -1,8 +1,12 @@
-// Simple JSON-file settings store (avoids native modules so `npm install` stays clean).
-const fs = require('fs');
+// Upgrade-safe settings store. The public API intentionally remains synchronous
+// because every existing caller expects getSettings()/setSettings() to return a
+// plain object, while sensitive values are encrypted on disk when the OS offers
+// a real credential-backed safeStorage implementation.
 const path = require('path');
-const { app } = require('electron');
+const { app, safeStorage } = require('electron');
 const { normalizeBaseUrl } = require('./openai-compatible');
+const { createSafeStorageProtector, createSettingsStore } = require('./store-core');
+const { migrateLegacyGeminiModels } = require('./gemini-models');
 
 const FILE = path.join(app.getPath('userData'), 'cue-data.json');
 
@@ -19,6 +23,9 @@ const DEFAULTS = {
     threads: 0
   },
   smart: false,
+  responseDetail: 'balanced',
+  textSize: 'comfortable',
+  onboarded: false,
   baseUrl: '',
   minimaxRegion: 'global_en',
   apiKeys: { openai: '', anthropic: '', gemini: '', deepgram: '', custom: '', ollama: '', groq: '', minimax: '' , azure: '' },
@@ -42,13 +49,17 @@ const DEFAULTS = {
   // Window position
   windowX: null,
   windowY: null,
+  windowWidth: null,
+  windowHeight: null,
+  shortcuts: {},
   models: {
     openai: { fast: 'gpt-4o-mini', smart: 'gpt-4o' },
     anthropic: { fast: 'claude-3-5-haiku-latest', smart: 'claude-3-5-sonnet-latest' },
-    // Kept in sync with CURRENT_GEMINI_DEFAULT in src/llm.js — gemini-2.0-flash
-    // (the previous default here) was retired by Google on 2026-03-03 and 404s
-    // on every request. gemini-2.5-flash is current and free-tier available.
-    gemini: { fast: 'gemini-2.5-flash', smart: 'gemini-2.5-flash' },
+    // Kept in sync with GEMINI_DEFAULT_MODELS in src/gemini-models.js (a test enforces it).
+    // Fast = live answers, Smart = hard coding / screenshot solves. The earlier
+    // gemini-2.0-flash default was retired on 2026-03-03 and gemini-2.5-flash is
+    // deprecated (rerouted 2026-12-01).
+    gemini: { fast: 'gemini-3.8-flash', smart: 'gemini-3.1-pro-preview' },
     custom: { fast: '', smart: '' },
     ollama: { fast: 'llama3.2', smart: 'llama3.3' },
     groq: { fast: 'llama-3.1-8b-instant', smart: 'llama-3.3-70b-versatile' },
@@ -57,43 +68,32 @@ const DEFAULTS = {
   }
 };
 
-let data = null;
+const settingsStore = createSettingsStore({
+  filePath: FILE,
+  defaults: DEFAULTS,
+  protector: createSafeStorageProtector(safeStorage),
+  normalizeBaseUrl,
+  maxAiRulesChars: MAX_AI_RULES_CHARS,
+});
 
-function deepMerge(base, over) {
-  const out = Array.isArray(base) ? base.slice() : { ...base };
-  for (const k of Object.keys(over || {})) {
-    if (over[k] && typeof over[k] === 'object' && !Array.isArray(over[k]) && typeof base[k] === 'object') {
-      out[k] = deepMerge(base[k], over[k]);
-    } else {
-      if (k === 'aiRules' && typeof over[k] === 'string') {
-        out[k] = over[k].slice(0, MAX_AI_RULES_CHARS);
-      } else {
-        out[k] = over[k];
-      }
-    }
+// One-time upgrade of the untouched legacy Gemini default pair. Runs lazily on the
+// first read so a damaged settings file still surfaces through the normal startup path.
+let geminiModelsChecked = false;
+function getSettings() {
+  const settings = settingsStore.getSettings();
+  if (geminiModelsChecked) return settings;
+  geminiModelsChecked = true;
+  const migrated = migrateLegacyGeminiModels(settings.models && settings.models.gemini);
+  if (!migrated) return settings;
+  try {
+    return settingsStore.setSettings({ models: { gemini: migrated } });
+  } catch (_) {
+    return settings; // createLLM falls back per tier; try again next launch
   }
-  return out;
 }
-
-function load() {
-  if (data) return data;
-  try { data = deepMerge(DEFAULTS, JSON.parse(fs.readFileSync(FILE, 'utf8'))); }
-  catch { data = deepMerge(DEFAULTS, {}); }
-
-
-  return data;
-}
-function save() { try { fs.writeFileSync(FILE, JSON.stringify(data, null, 2)); } catch (e) { /* ignore */ } }
 
 module.exports = {
   MAX_AI_RULES_CHARS,
-  getSettings() { return load(); },
-  setSettings(patch) {
-    load();
-    const nextSettings = deepMerge(data, patch || {});
-    nextSettings.baseUrl = normalizeBaseUrl(nextSettings.baseUrl);
-    data = nextSettings;
-    save();
-    return data;
-  }
+  getSettings,
+  setSettings: (patch) => settingsStore.setSettings(patch),
 };

@@ -1,15 +1,20 @@
 // LLM factory — OpenAI, Anthropic, Gemini, and OpenAI-compatible APIs behind one streaming interface.
 // stream({ system, turns:[{role,text}], imageDataUrl, maxTokens, onToken }) -> Promise<fullText>
 
-const { createCompatibleClientOptions } = require('./openai-compatible');
+const { createCompatibleClientOptions, normalizeBaseUrl } = require('./openai-compatible');
+const { safeErrorMessage } = require('./error-safety');
+const { GEMINI_DEFAULT_MODELS } = require('./gemini-models');
 
 const CUSTOM_PROVIDER = 'custom';
+const DEFAULT_OLLAMA_BASE_URL = 'http://localhost:11434';
 // gemini-2.0-flash was Google's default here until it was deprecated (Feb 2026)
 // and fully retired (Mar 3 2026) — every request against it now 404s with a
 // generic "exception parsing response" body. gemini-2.5-flash is the model
 // Google's own SDK examples standardize on and is documented as free-tier
 // available, so it is the single default used everywhere in this file.
-const CURRENT_GEMINI_DEFAULT = 'gemini-2.5-flash';
+// Per-tier defaults (Fast / Smart) live in gemini-models.js; CURRENT_GEMINI_DEFAULT
+// stays exported as the Fast tier for callers that want a single safe id.
+const CURRENT_GEMINI_DEFAULT = GEMINI_DEFAULT_MODELS.fast;
 const DEFAULT_MODELS = {
   openai: 'gpt-4o-mini',
   anthropic: 'claude-3-5-haiku-latest',
@@ -19,6 +24,19 @@ const DEFAULT_MODELS = {
   minimax: 'MiniMax-M2.7',
   azure: 'gpt-4o-mini'
 };
+
+// Response length is a user-facing detail preference, independent of the
+// Fast/Smart model tier. Existing settings files have no responseDetail field,
+// so balanced is deliberately the compatibility default.
+const RESPONSE_DETAIL_TOKENS = Object.freeze({
+  concise: 1200,
+  balanced: 2400,
+  detailed: 4000
+});
+
+function resolveResponseDetail(value) {
+  return Object.prototype.hasOwnProperty.call(RESPONSE_DETAIL_TOKENS, value) ? value : 'balanced';
+}
 
 // Gemini model ids that Google has since deprecated/retired. A settings file
 // saved before this fix can still have one of these persisted on disk, so
@@ -70,9 +88,9 @@ function formatRetryWait(seconds) {
   return `${minutes} minute${minutes === 1 ? '' : 's'}`;
 }
 
-function formatProviderErrorMessage(error, provider, model) {
+function formatProviderErrorMessage(error, provider, model, secrets = []) {
   const label = normalizeProviderName(provider);
-  const rawMessage = (error && (error.message || String(error))) || '';
+  const rawMessage = safeErrorMessage(error, { secrets, fallback: 'Unknown LLM error.' });
 
   if (isQuotaError(error)) {
     const retrySeconds = extractRetryDelaySeconds(rawMessage);
@@ -134,9 +152,20 @@ async function streamOpenAI({ apiKey, baseURL, model, system, turns, imageDataUr
 // Azure AI Foundry Models API (cognitiveservices.azure.com hosts) lives under
 // {endpoint}/openai/v1 and authenticates with the `api-key` header.
 function normalizeAzureBaseURL(raw) {
-  let u = String(raw || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
-  if (!u) return '';
-  if (/cognitiveservices\.azure\.com/i.test(u) && !/\/openai\/v1$/i.test(u)) {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  let parsed;
+  try {
+    parsed = new URL(input);
+  } catch {
+    throw new Error('Azure endpoint must be a valid HTTPS URL.');
+  }
+  if (parsed.protocol !== 'https:') throw new Error('Azure endpoint must use HTTPS.');
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Azure endpoint must not contain credentials, a query string, or a fragment.');
+  }
+  let u = parsed.toString().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+  if (/cognitiveservices\.azure\.com/i.test(parsed.hostname) && !/\/openai\/v1$/i.test(u)) {
     u += '/openai/v1';
   }
   return u;
@@ -203,6 +232,8 @@ async function streamAnthropic({ apiKey, model, system, turns, imageDataUrl, max
   return full;
 }
 
+const GEMINI_THINKING_HEADROOM_TOKENS = 8192;
+
 async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTokens, onToken }) {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
@@ -215,8 +246,11 @@ async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTok
     }
     return { role: t.role === 'assistant' ? 'model' : 'user', parts };
   });
+  // Gemini 2.5+/3.x "thinking" tokens are billed and counted against maxOutputTokens.
+  // Without headroom a tight Concise cap can be spent thinking and return no visible
+  // answer. The prompt, not this cap, keeps the spoken answer short.
   const stream = await ai.models.generateContentStream({
-    model, contents, config: { systemInstruction: system, maxOutputTokens: maxTokens }
+    model, contents, config: { systemInstruction: system, maxOutputTokens: maxTokens + GEMINI_THINKING_HEADROOM_TOKENS }
   });
   let full = '';
   for await (const chunk of stream) {
@@ -226,8 +260,20 @@ async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTok
   return full;
 }
 
+function normalizeOllamaBaseURL(raw) {
+  const input = typeof raw === 'string' && raw.trim() ? raw : DEFAULT_OLLAMA_BASE_URL;
+  try {
+    return normalizeBaseUrl(input);
+  } catch (error) {
+    // Keep the shared URL policy while naming the field the user can fix.
+    throw new Error(String(error && error.message ? error.message : error).replace(/Base URL/g, 'Ollama URL'));
+  }
+}
+
 async function streamOllama({ apiKey, model, system, turns, imageDataUrl, maxTokens, onToken }) {
-  const baseUrl = apiKey || 'http://localhost:11434';
+  // Validate at the network boundary as well as during configuration so future
+  // callers cannot send private context over remote plaintext HTTP.
+  const baseUrl = normalizeOllamaBaseURL(apiKey);
   const url = `${baseUrl.replace(/\/$/, '')}/api/chat`;
 
   const messages = [{ role: 'system', content: system }];
@@ -250,7 +296,7 @@ async function streamOllama({ apiKey, model, system, turns, imageDataUrl, maxTok
     response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, stream: true })
+      body: JSON.stringify({ model, messages, stream: true, options: { num_predict: maxTokens } })
     });
   } catch (err) {
     throw new Error(`Ollama fetch failed: ${err.message}. Is Ollama running at ${baseUrl}?`);
@@ -292,19 +338,27 @@ async function streamOllama({ apiKey, model, system, turns, imageDataUrl, maxTok
   return full;
 }
 
+// The model id the current Fast/Smart tier resolves to, including Gemini
+// self-healing and per-tier fallbacks. Shared by createLLM and the UI.
+function resolveModel(settings) {
+  const provider = settings.provider;
+  const tier = settings.smart ? 'smart' : 'fast';
+  const models = settings.models || {};
+  let model = (models[provider] || {})[tier];
+  if (provider === 'gemini' && DEAD_GEMINI_MODEL_RE.test(model || '')) {
+    model = GEMINI_DEFAULT_MODELS[tier];
+  }
+  if (!model) model = provider === 'gemini' ? GEMINI_DEFAULT_MODELS[tier] : (DEFAULT_MODELS[provider] || '');
+  return model;
+}
+
 function createLLM(settings) {
   const provider = settings.provider;
   const keys = settings.apiKeys || {};
   let apiKey = keys[provider];
   let baseURL = '';
   let configurationError = '';
-  const tier = settings.smart ? 'smart' : 'fast';
-  const models = settings.models || {};
-  let model = (models[provider] || {})[tier];
-  if (provider === 'gemini' && DEAD_GEMINI_MODEL_RE.test(model || '')) {
-    model = CURRENT_GEMINI_DEFAULT;
-  }
-  if (!model) model = DEFAULT_MODELS[provider] || '';
+  const model = resolveModel(settings);
   const minimaxRegion = settings.minimaxRegion || 'global_en';
   const endpoint = settings.azureEndpoint || '';
 
@@ -319,21 +373,34 @@ function createLLM(settings) {
     if (!model && !configurationError) {
       configurationError = 'Set a Fast or Smart model for the Custom provider.';
     }
-  } else if (provider !== 'ollama' && !apiKey) {
-    // Ollama is a local server: the field holds a URL, and no key is required.
+  } else if (provider === 'ollama') {
+    try {
+      // Ollama needs no key: this legacy field contains its endpoint URL.
+      apiKey = normalizeOllamaBaseURL(apiKey);
+    } catch (error) {
+      configurationError = error.message;
+    }
+  } else if (!apiKey) {
     configurationError = `Add your ${provider} API key in Settings.`;
   }
 
-  // Azure needs a second credential: the resource endpoint.
-  if (!configurationError && provider === 'azure' && !endpoint) {
-    configurationError = 'Add your Azure AI Foundry endpoint in Settings.';
+  // Azure needs a second credential: validate it before a key can ever be sent.
+  if (!configurationError && provider === 'azure') {
+    try {
+      if (!endpoint) throw new Error('Add your Azure AI Foundry endpoint in Settings.');
+      normalizeAzureBaseURL(endpoint);
+    } catch (error) {
+      configurationError = error.message;
+    }
   }
 
   const ready = !configurationError && !!model;
-  const maxTokens = settings.smart ? 1400 : 700;
+  const responseDetail = resolveResponseDetail(settings.responseDetail);
+  const maxTokens = RESPONSE_DETAIL_TOKENS[responseDetail];
 
   return {
     provider, model, apiKey, baseURL,
+    responseDetail, maxTokens,
     ready,
     configurationError,
     async stream(params) {
@@ -350,10 +417,21 @@ function createLLM(settings) {
         if (provider === 'azure') return await streamAzure(args);
         throw new Error('unknown provider: ' + provider);
       } catch (error) {
-        throw new Error(formatProviderErrorMessage(error, provider, model));
+        throw new Error(formatProviderErrorMessage(error, provider, model, [apiKey]));
       }
     }
   };
 }
 
-module.exports = { createLLM, formatProviderErrorMessage, isQuotaError, CURRENT_GEMINI_DEFAULT };
+module.exports = {
+  createLLM,
+  resolveModel,
+  GEMINI_DEFAULT_MODELS,
+  formatProviderErrorMessage,
+  isQuotaError,
+  normalizeAzureBaseURL,
+  normalizeOllamaBaseURL,
+  CURRENT_GEMINI_DEFAULT,
+  RESPONSE_DETAIL_TOKENS,
+  resolveResponseDetail
+};

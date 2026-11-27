@@ -23,28 +23,28 @@ cue floats a small glass panel on top of everything. It takes **three separate i
 
 | Feature | How to trigger | What it uses |
 |---|---|---|
-| **Assist** | `⌘` `↵` (macOS) or `Ctrl` `Enter` (Windows), configurable | your screen + recent conversation |
+| **Assist** | `⌘` `↵` (macOS) or `Ctrl` `Enter` (Windows) | your screen + recent conversation |
 | **What should I say?** | button | meeting audio + your mic |
 | **Follow-up questions** | button | the whole conversation |
 | **Recap** | button | the whole conversation |
 | **Ask anything** | type + `↵` | your screen + conversation |
 | **Solve a coding problem** | `⌘` `H` (macOS) or `Ctrl` `H` (Windows) | your screen only |
-| **Smart** toggle | pill in the box | switches to a smarter (slower) model |
+| **Smart** toggle | pill in the box | switches to a smarter (slower) model; answer length is set separately under Style |
 
 It's a copilot for **live meetings** ("what do I say to that?") and **coding problems** (screenshot → full solution), and it's designed to be **invisible in screen shares** so it stays your private assistant.
 
 ### Platform support
 
-|  | macOS | Windows 11 / 10 2004+ |
+|  | macOS 13+ | Windows 11 / 10 2004+ |
 |---|---|---|
 | Screen + coding help | ✅ | ✅ |
 | Your mic (the **You** channel) | ✅ | ✅ |
-| Meeting audio (the **Them** channel) | ✅ macOS 14.4+ | ✅ |
+| Meeting audio (the **Them** channel) | ✅ macOS 15+ via the native picker | ✅ |
 | Hidden from screen shares | ⚠️ best-effort, weaker on macOS 15.4+ | ✅ `WDA_EXCLUDEFROMCAPTURE` |
 | Permissions to grant | Microphone **and** Screen Recording | Microphone only |
 
 > [!NOTE]
-> **Meeting audio needs macOS 14.4+.** Capturing the *other* person — what powers **What should I say?**, **Follow-up questions**, and **Recap** — uses system-audio loopback. On Windows that works out of the box. On macOS it relies on ScreenCaptureKit, which cue enables through Chromium's `MacLoopbackAudioForScreenShare` and `MacSckSystemAudioLoopbackOverride` switches; on older macOS the *Them* channel stays silent while your screen and the **You** channel keep working.
+> **Meeting audio needs macOS 15 or newer.** Capturing the *other* person — what powers **What should I say?**, **Follow-up questions**, and **Recap** — uses the native macOS screen picker; select a screen and allow system audio when prompted. On Windows, loopback works without a picker. On older macOS releases the *Them* channel is unavailable while your microphone and screen assistance keep working.
 
 ---
 
@@ -57,11 +57,11 @@ Option A is the easiest on both platforms. Use Option B if you'd rather run from
 Go to the [**Releases**](../../releases) page, then choose your platform:
 
 - **Windows 10/11 (x64):** download **`cue-win-x64.exe`**, run it, and launch cue from the Start menu. The installer is unsigned, so Windows SmartScreen may show an **Unknown publisher** warning.
-- **macOS (Apple silicon):** download **`cue-…-arm64-mac.zip`**, unzip it, drag **`cue.app`** into **Applications**, and open it.
+- **macOS 13 or newer (Apple silicon):** download **`cue-…-arm64-mac.zip`**, unzip it, drag **`cue.app`** into **Applications**, and open it.
 
 ### Option B — Run from source (macOS or Windows)
 
-You need [Node.js](https://nodejs.org) 22.12+ installed (required by dev dependencies). No Xcode and no Visual Studio build tools required — cue deliberately avoids native modules.
+You need [Node.js](https://nodejs.org) 22.12+ installed (required by dev dependencies). No Xcode and no Visual Studio build tools required — the one native module (`uiohook-napi`, for Alt + wheel scrolling) ships prebuilt binaries for Windows, macOS, and Linux.
 
 ```bash
 git clone https://github.com/Blueturboguy07/cue.git
@@ -130,7 +130,7 @@ To use an OpenAI-compatible endpoint, select **Custom** and configure its Base U
 | OpenClaw local gateway | `http://127.0.0.1:18789/v1` | `openclaw/default` |
 | Ollama | `http://127.0.0.1:11434/v1` | An installed Ollama model ID |
 
-Your key is stored **only on your computer** (in `cue-data.json`) and is sent **only** to that provider. cue has no server and collects nothing.
+Your key is stored **only on your computer** (in `cue-data.json`), encrypted with your operating system's protected storage when available, and sent **only** to that provider. cue has no server and collects nothing.
 
 ### Optional — transcribe locally with whisper.cpp
 
@@ -163,14 +163,22 @@ cue is hidden from most screen-share tools automatically — **Google Meet, Micr
 
 > On Windows, press **`Ctrl`** wherever **`⌘`** appears below. cue's own UI relabels the keys to match your OS.
 
-- **`⌘` `↵` — Assist.** The do-the-smart-thing key. On a coding problem it solves it; in a conversation it tells you what to say. Works from anywhere. Change it under **Settings → Keyboard shortcuts**.
+- **Assist** (`⌘` `↵`) — broader help using your typed request, screen, and recent conversation.
+- **What should I say?** (`⌘` `⇧` `↵`) — drafts a natural reply to the latest question cue heard, or to a question you pasted.
 - **`⌘` `H` — Solve what's on screen.** Screenshots a coding problem and returns the approach, code, and time/space complexity.
-- **The `▢` button** (top bar) — start/stop **listening** to a meeting. The green dot means it's live.
+- **Listen** (top bar) — starts transcription of your microphone and meeting audio. It changes to **Stop listening** while active.
 - **Type a question** in the box and press `↵` to ask about your screen or conversation.
-- **Smart** — flip it on for a smarter, more thorough model; off for fast and cheap.
+- **Smart** — flip it on for a more capable model; choose Concise, Balanced, or Detailed independently under **Settings → Style**.
 - **Hide** collapses the panel to just the top bar. Drag cue around by the **top pill**. Quit with `⌘` `⇧` `X` on macOS or `Ctrl` `Shift` `X` on Windows.
 
-The panel is see-through and click-through — the empty space around it never blocks the app behind it.
+The panel is see-through. Hover cue and use the wheel anywhere over its controls to scroll the answer; you do not need to click or focus it first. Use the labeled **Drag to move** area to reposition it and the visible lower-right corner grip to resize it.
+
+**Scrolling and text size while another app has focus**
+
+- **`Alt` + mouse wheel** scrolls the chat from anywhere, even with the pointer over another app. Plain wheel still goes to whatever is under the pointer. On macOS this needs **Accessibility** permission for cue (System Settings → Privacy & Security → Accessibility); without it the feature quietly stays off.
+- **`Ctrl` `Shift` `↑` / `↓`** (`⌘` `⇧` `↑` / `↓` on macOS) scroll the chat too, with no extra permission.
+- **`Ctrl` `+` / `-` / `0`** (`⌘` on macOS) resize the answer text only; the rest of the window stays put.
+- **`Ctrl` `Shift` `M`** switches between the Fast and Smart model.
 
 ---
 
@@ -181,7 +189,7 @@ cue is an [Electron](https://www.electronjs.org/) app. Everything runs locally e
 **The three inputs are kept completely separate:**
 - **Screen** — captured with Electron's `desktopCapturer` (full-resolution screenshots, taken only when a feature needs one).
 - **Your mic ("You")** — `getUserMedia` → downsampled to 16 kHz audio → transcribed.
-- **Meeting audio ("Them")** — `getDisplayMedia` loopback capture of your system's output audio, kept on its own channel so cue knows *who* said what. **Windows only** — Chromium doesn't implement loopback capture elsewhere, so on macOS this stream comes back video-only and the channel stays silent.
+- **Meeting audio ("Them")** — `getDisplayMedia` captures system output on its own channel so cue knows *who* said what. Windows uses loopback directly; macOS 15+ uses the native system picker and requires the user to select a screen and allow system audio.
 
 Both audio streams are transcribed by the independently selected speech provider (local whisper.cpp, Deepgram, OpenAI, or Gemini) and fed, with an optional screenshot, to your chat model. Responses **stream** into the panel word-by-word.
 
@@ -220,7 +228,7 @@ Try `base.en`, `tiny.en`, or a quantized `q5`/`q8` model. Model size in Settings
 You probably granted an older build. Because the app is ad-hoc signed, a rebuild changes its identity and macOS stops honoring the old grant (the checkmark can linger). Toggle cue **off and on** in System Settings → Screen Recording, or remove and re-add it.
 
 **"What should I say?", "Follow-up questions", or "Recap" never hear the other person (macOS).**
-Expected — meeting audio is Windows-only (see [Platform support](#platform-support)). Your own mic still transcribes, so those features see the *You* side of the conversation but never the *Them* side.
+Meeting audio requires macOS 15 or newer plus Screen Recording/System Audio permission (see [Platform support](#platform-support)). On older macOS releases your own mic still transcribes, but the *Them* channel is unavailable.
 
 **cue has no dock or taskbar icon — how do I quit it?**
 That's deliberate; it stays out of your way. Press **`Ctrl` `Shift` `X`** (**`⌘` `⇧` `X`** on macOS). If the shortcut didn't register because another app claimed it, end the **cue** (or **electron**) process in Task Manager / Activity Monitor.
@@ -248,12 +256,14 @@ Run `xattr -cr /Applications/cue.app` in Terminal once (see Install → Option A
 ## Privacy
 
 - No Cue accounts, hosted service, or telemetry. cue collects nothing.
-- Your API keys live in a local file (`cue-data.json`) and are sent only to the provider you chose.
+- Your API keys and personal profile fields live in a local file (`cue-data.json`). They are encrypted with OS-protected storage when it is available, written atomically, and kept with a local recovery backup so an interrupted save does not silently erase them.
+- API keys are sent only to the provider they authenticate with. They are never included in diagnostics.
 - When Custom is selected, its API key and LLM request data are sent to the Base URL you configured.
-- Your optional résumé text also lives in `cue-data.json` and is sent with each model request to your selected AI provider. It is stored as plain text; clear it in Settings to remove it.
+- Your optional résumé text is sent with relevant model requests to your selected AI provider. Clear it in Settings to remove it from cue's local data.
 - In Local transcription mode, microphone and meeting audio stay on your computer. In cloud transcription modes, audio is sent only to the selected speech provider.
 - Audio utterances and the current transcript stay in memory; Cue does not write captured audio to disk. Downloaded local model files remain on disk until you delete them.
 - Screenshots are sent to your selected chat provider only when a feature needs the screen.
+- Alt + wheel scrolling uses a system-wide input hook, but cue subscribes to **wheel events only**: keystrokes and clicks are never subscribed to, read, stored, or sent anywhere, and nothing from the hook leaves the process.
 
 ## Contributing
 

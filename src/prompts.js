@@ -10,9 +10,16 @@ function formatTranscript(turns, limit) {
   return recent.map((t) => (t.channel === 'them' ? 'Them: ' : 'You: ') + t.text).join('\n');
 }
 
+const SPOKEN_RESPONSE_RULES =
+  'Optimize the response for speaking aloud and for reading at a glance. ' +
+  'Lead with the answer. Use short sentences, short paragraphs, plain language, and a natural conversational rhythm. ' +
+  'Avoid dense math, raw LaTeX, symbol-heavy derivations, and unexplained jargon unless the user explicitly asks for that level of technical detail. ' +
+  'When math or a technical term is necessary, explain the meaning and practical conclusion in ordinary words first, then use only the minimum notation needed. ' +
+  'Prefer a concrete example over an abstract derivation. Do not turn a simple answer into a lecture.';
+
 function buildSystem(base, contextBlock) {
-  if (!contextBlock) return base;
-  return contextBlock + '\n\n' + base;
+  const prompt = contextBlock ? contextBlock + '\n\n' + base : base;
+  return prompt + '\n\n' + SPOKEN_RESPONSE_RULES;
 }
 
 // Apply AI rules to a system prompt if the mode wants them. LeetCode returns
@@ -53,7 +60,10 @@ const MODES = {
     },
     build(ctx) {
       const t = formatTranscript(ctx.transcript, 14);
-      return 'Recent conversation:\n' + (t || '(none)') + '\n\nRespond with exactly what I should say right now.';
+      const request = (ctx.userText || '').trim();
+      return 'Recent conversation:\n' + (t || '(none)') +
+        (request ? '\n\nUser request or note:\n' + request : '') +
+        '\n\nRespond with exactly what I should say right now. If the user supplied a request, answer that request directly.';
     }
   },
 
@@ -68,7 +78,10 @@ const MODES = {
         'You are cue, whispering the perfect reply to the candidate during a live interview. ' +
         BASE_RULES +
         '"Them" is the interviewer; "You" is the candidate.\n\n' +
-        'Draft ONE natural, confident reply the candidate can say out loud, in first person.\n\n' +
+        'Draft ONE natural, confident reply the candidate can say out loud, in first person. ' +
+        'Answer the interviewer\'s latest question or request first. Use earlier turns only to understand references and maintain continuity; never drift back to an older question. ' +
+        'If the latest question is a short follow-up, resolve it naturally from the recent conversation. ' +
+        'If the candidate has already started answering, continue from their latest words without restarting or repeating them.\n\n' +
         'Rules by question type:\n' +
         '• BEHAVIORAL: Use a real STAR story from their background. Situation (1 sentence) → Task (1 sentence) → Action (2–3 sentences, specific steps) → Result (1 sentence with metric if possible). Never generic.\n' +
         '• MOTIVATION: Specific reasons tied to the company/role, not "I want to grow".\n' +
@@ -82,8 +95,11 @@ const MODES = {
     },
     build(ctx) {
       const t = formatTranscript(ctx.transcript, 16);
-      return 'Interview conversation so far:\n' + (t || '(listening not started yet)') +
-        '\n\nWhat should I say next?';
+      const latestInterviewerTurn = [...ctx.transcript].reverse().find((turn) => turn.channel === 'them' && turn.text && turn.text.trim());
+      const latestQuestion = latestInterviewerTurn ? latestInterviewerTurn.text.trim() : '(no interviewer question captured yet)';
+      return 'Latest interviewer question or prompt — answer this first:\n' + latestQuestion +
+        '\n\nRecent conversation for context only:\n' + (t || '(listening not started yet)') +
+        '\n\nGive me the natural words to say next. If there is no clear question yet, suggest one brief line that keeps the conversation moving without inventing context.';
     }
   },
 
@@ -98,7 +114,7 @@ const MODES = {
         'You are cue. Suggest 2–4 sharp follow-up questions the candidate could ask the interviewer.\n' +
         'Base them on what was discussed and the candidate\'s background/target role.\n' +
         'Good follow-ups: show genuine curiosity, demonstrate research, highlight the candidate\'s strengths, or uncover role details.\n' +
-        'Return as a bullet list only. No preamble.',
+        'Return as a bullet list only. Write each bullet as a natural question the candidate can say aloud. No preamble.',
         contextBlock
       ), aiRules, 'followup');
     },

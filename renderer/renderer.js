@@ -9,7 +9,7 @@
   // ---- paint icons -------------------------------------------------------
   $('#logo-btn').innerHTML = icon('logo', { size: 18 });
   $('.tb-hide .chev').innerHTML = icon('chevron-down', { size: 14 });
-  $('#stop-btn').innerHTML = icon('stop-square', { size: 15 });
+  $('.listen-icon').innerHTML = icon('mic', { size: 15 });
   $('#quit-btn').innerHTML = icon('x', { size: 14 });
   document.querySelector('.act[data-mode="assist"] .ic').innerHTML = icon('sparkles', { size: 16 });
   document.querySelector('.act[data-mode="say"] .ic').innerHTML = icon('wand-sparkles', { size: 16 });
@@ -17,7 +17,13 @@
   document.querySelector('.act[data-mode="recap"] .ic').innerHTML = icon('refresh-cw', { size: 16 });
   $('#smart-toggle .ic').innerHTML = icon('zap', { size: 14 });
   $('#more-btn').innerHTML = icon('more-horizontal', { size: 18 });
-  $('#send-btn').innerHTML = icon('play', { size: 15 });
+  $('#send-btn').innerHTML = icon('arrow-up', { size: 17, stroke: 2.4 });
+  $('#close-sidebar-btn').innerHTML = icon('x', { size: 14 });
+  const prepIcons = { resume: 'file-text', jd: 'briefcase', stories: 'target', salary: 'circle-dollar-sign' };
+  document.querySelectorAll('#prep-status .prep-item').forEach((el) => {
+    const glyph = el.querySelector('.pi');
+    if (glyph) glyph.innerHTML = icon(prepIcons[el.dataset.field] || 'file-text', { size: 12 });
+  });
   const clearIC = document.querySelector('#clear-transcript-btn .ic');
   if (clearIC) clearIC.innerHTML = icon('trash-2', { size: 15 });
 
@@ -27,40 +33,106 @@
   let busy = false;
   let aiEl = null;       // current streaming <div class="ai-text">
   let caretEl = null;
-  let responseCount = 0;
-  const MAX_RESPONSES = 20;
+  let streamingTextNode = null;
+  let currentResponseText = '';
+  let pendingTokens = '';
+  let tokenFrame = 0;
+  let activeResponseGroup = null;
+  let activeCopyButton = null;
+  let captureActive = false;
+  let interviewerTurnCount = 0;
 
   const messages = $('#messages');
 
+  function updateListeningControl(active) {
+    const button = $('#stop-btn');
+    const label = button.querySelector('.listen-label');
+    const glyph = button.querySelector('.listen-icon');
+    button.classList.toggle('active', !!active);
+    button.setAttribute('aria-pressed', String(!!active));
+    button.setAttribute('aria-label', active ? 'Stop listening' : 'Start listening');
+    if (label) label.textContent = active ? 'Stop listening' : 'Listen';
+    if (glyph) glyph.innerHTML = icon(active ? 'stop-square' : 'mic', { size: 15 });
+  }
+
   function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
-  // minimal, safe markdown: fenced code, bullets, inline code, bold, paragraphs
+  // Small, safe Markdown subset. It keeps model structure readable without
+  // permitting arbitrary HTML, scriptable links, or embedded content.
   function renderMarkdown(text) {
     const lines = text.split('\n');
-    let html = '', inCode = false, inList = false, buf = [];
-    const flushP = () => { if (buf.length) { html += '<p>' + inline(buf.join(' ')) + '</p>'; buf = []; } };
+    let html = '', inCode = false, listType = null, buf = [];
+    const flushP = () => {
+      if (!buf.length) return;
+      html += '<p>' + buf.map(inline).join('<br>') + '</p>';
+      buf = [];
+    };
+    const closeList = () => {
+      if (!listType) return;
+      html += `</${listType}>`;
+      listType = null;
+    };
     const inline = (s) => esc(s)
       .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+      .replace(/(^|\s)\*([^*]+)\*(?=\s|$)/g, '$1<em>$2</em>');
     for (const raw of lines) {
       const line = raw;
       if (/^```/.test(line.trim())) {
-        if (!inCode) { flushP(); if (inList) { html += '</ul>'; inList = false; } html += '<pre><code>'; inCode = true; }
+        if (!inCode) { flushP(); closeList(); html += '<pre><code>'; inCode = true; }
         else { html += '</code></pre>'; inCode = false; }
         continue;
       }
       if (inCode) { html += esc(line) + '\n'; continue; }
-      if (/^\s*[-*]\s+/.test(line)) { flushP(); if (!inList) { html += '<ul>'; inList = true; } html += '<li>' + inline(line.replace(/^\s*[-*]\s+/, '')) + '</li>'; continue; }
-      if (line.trim() === '') { flushP(); if (inList) { html += '</ul>'; inList = false; } continue; }
+      const heading = /^(#{1,3})\s+(.+)$/.exec(line.trim());
+      if (heading) {
+        flushP(); closeList();
+        const level = Math.min(heading[1].length + 1, 4);
+        html += `<h${level}>${inline(heading[2])}</h${level}>`;
+        continue;
+      }
+      const unordered = /^\s*[-*]\s+(.+)$/.exec(line);
+      const ordered = /^\s*\d+[.)]\s+(.+)$/.exec(line);
+      if (unordered || ordered) {
+        flushP();
+        const nextType = unordered ? 'ul' : 'ol';
+        if (listType !== nextType) { closeList(); html += `<${nextType}>`; listType = nextType; }
+        html += '<li>' + inline((unordered || ordered)[1]) + '</li>';
+        continue;
+      }
+      const quote = /^\s*>\s?(.+)$/.exec(line);
+      if (quote) { flushP(); closeList(); html += '<blockquote>' + inline(quote[1]) + '</blockquote>'; continue; }
+      if (/^\s*(?:---+|___+)\s*$/.test(line)) { flushP(); closeList(); html += '<hr>'; continue; }
+      if (line.trim() === '') { flushP(); closeList(); continue; }
+      closeList();
       buf.push(line.trim());
     }
-    flushP(); if (inList) html += '</ul>'; if (inCode) html += '</code></pre>';
+    flushP(); closeList(); if (inCode) html += '</code></pre>';
     return html;
   }
 
-  function clearMessages() { messages.innerHTML = ''; aiEl = null; caretEl = null; }
+  function setEmptyStateVisible(visible) {
+    const empty = document.getElementById('empty-state');
+    if (empty) empty.classList.toggle('hidden', !visible);
+  }
+
+  function clearMessages() {
+    messages.querySelectorAll('.response-group, .user-bubble, .ai-text').forEach((el) => el.remove());
+    aiEl = null;
+    caretEl = null;
+    streamingTextNode = null;
+    currentResponseText = '';
+    pendingTokens = '';
+    activeResponseGroup = null;
+    activeCopyButton = null;
+    if (tokenFrame) cancelAnimationFrame(tokenFrame);
+    tokenFrame = 0;
+    setEmptyStateVisible(true);
+  }
 
   function addUserBubble(text) {
+    setEmptyStateVisible(false);
     const b = document.createElement('div');
     b.className = 'user-bubble';
     b.textContent = text;
@@ -68,44 +140,83 @@
   }
 
   function startAi(small) {
+    setEmptyStateVisible(false);
     aiEl = document.createElement('div');
     aiEl.className = 'ai-text' + (small ? ' small' : '');
-    aiEl.dataset.raw = '';
+    currentResponseText = '';
+    pendingTokens = '';
+    streamingTextNode = document.createTextNode('');
     caretEl = document.createElement('span');
     caretEl.className = 'ai-caret';
+    aiEl.appendChild(streamingTextNode);
     aiEl.appendChild(caretEl);
     messages.appendChild(aiEl);
   }
 
-  function appendToken(t) {
-    if (!aiEl) startAi(false);
-    aiEl.dataset.raw += t;
-    const span = document.createElement('span');
-    span.className = 'w';
-    span.textContent = t;
-    // Guard: caretEl must be a child of aiEl
-    if (caretEl && caretEl.parentNode === aiEl) {
-      aiEl.insertBefore(span, caretEl);
-    } else {
-      aiEl.appendChild(span);
-    }
+  function isNearBottom(el, threshold = 72) {
+    return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
   }
 
-  function finalizeAi() {
+  function flushTokenBuffer() {
+    tokenFrame = 0;
+    if (!pendingTokens) return;
+    const shouldFollow = isNearBottom(messages);
+    const chunk = pendingTokens;
+    pendingTokens = '';
+    currentResponseText += chunk;
+    if (streamingTextNode) streamingTextNode.appendData(chunk);
+    if (shouldFollow) messages.scrollTop = messages.scrollHeight;
+  }
+
+  function appendToken(t) {
+    if (!aiEl) startAi(false);
+    pendingTokens += t;
+    if (busy) armBusyFailsafe();
+    if (!tokenFrame) tokenFrame = requestAnimationFrame(flushTokenBuffer);
+  }
+
+  function finalizeAi(cancelled) {
     if (!aiEl) return;
-    const raw = aiEl.dataset.raw || '';
+    if (tokenFrame) cancelAnimationFrame(tokenFrame);
+    tokenFrame = 0;
+    flushTokenBuffer();
+    const raw = currentResponseText.trim()
+      ? currentResponseText
+      : (cancelled ? 'Stopped before an answer came back.' : 'No answer came back. Try again, or switch models in Settings.');
     aiEl.innerHTML = renderMarkdown(raw);
-    aiEl = null; caretEl = null;
+    if (activeResponseGroup) activeResponseGroup.dataset.responseText = raw;
+    if (activeCopyButton) activeCopyButton.disabled = !raw;
+    aiEl = null;
+    caretEl = null;
+    streamingTextNode = null;
+    currentResponseText = '';
+    pendingTokens = '';
+    activeResponseGroup = null;
+    activeCopyButton = null;
   }
 
   let busyFailsafe = null;
+  function armBusyFailsafe() {
+    clearTimeout(busyFailsafe);
+    busyFailsafe = setTimeout(() => setBusy(false), 40000);
+  }
+
+  const sendTitleIdle = 'Send question';
   function setBusy(v) {
     busy = v;
-    $('#send-btn').classList.toggle('busy', v);
+    const send = $('#send-btn');
+    send.classList.toggle('busy', v);
+    send.setAttribute('aria-busy', String(v));
+    // While an answer streams the send button becomes Stop, so a slow or wrong answer never traps the user.
+    send.innerHTML = v ? icon('stop-square', { size: 14 }) : icon('arrow-up', { size: 17, stroke: 2.4 });
+    send.setAttribute('aria-label', v ? 'Stop answer' : sendTitleIdle);
+    messages.setAttribute('aria-busy', String(v));
+    messages.setAttribute('aria-live', v ? 'off' : 'polite');
+    document.querySelectorAll('.act').forEach((button) => { button.disabled = v; });
     clearTimeout(busyFailsafe);
     // Failsafe: main has a 25s stream watchdog that always sends llm:done/llm:error, but if a
     // terminal event is ever lost the whole UI stays frozen — self-clear after a generous window.
-    if (v) busyFailsafe = setTimeout(() => { busy = false; $('#send-btn').classList.toggle('busy', false); }, 40000);
+    if (v) armBusyFailsafe();
   }
 
   // ---- transcript helpers ------------------------------------------------
@@ -145,16 +256,30 @@
     }, ms);
   }
 
+  async function copyText(text) {
+    if (!text) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      const fallback = document.createElement('textarea');
+      fallback.value = text;
+      fallback.setAttribute('readonly', '');
+      fallback.className = 'copy-fallback';
+      document.body.appendChild(fallback);
+      fallback.select();
+      const copied = document.execCommand('copy');
+      fallback.remove();
+      return copied;
+    }
+  }
+
   // ---- actions -----------------------------------------------------------
   function runMode(mode, text) {
     if (busy) return;
     setBusy(true);
     cue.ask({ mode, text: text || '' });
   }
-
-  document.querySelectorAll('.act').forEach((btn) => {
-    btn.addEventListener('click', () => runMode(btn.dataset.mode, ''));
-  });
 
   const input = $('#input');
   const placeholder = $('#placeholder');
@@ -478,30 +603,69 @@
   input.addEventListener('blur', () => { composer.classList.remove('focused'); syncPlaceholder(); });
   $('#input-area').addEventListener('click', () => input.focus());
 
-  function send() {
+  function consumeComposerText() {
     const text = input.value.trim();
-    if (!text) { runMode('assist', ''); return; }
     const wasFromSTT = inputFromSTT;
-    
-    // Save to history before clearing (in case user wants to redo)
-    saveToQuestionHistory(text);
-    
-    input.value = '';
-    inputFromSTT = false;
-    lastSTTValue = ''; // FIX #6: Clear tracked STT value
-    userSpeechStart = null;
-    composer.classList.remove('stt-filling', 'stt-dimmed', 'stt-ready', 'stt-accumulating');
-    clearTimeout(softClearTimer);
-    clearTimeout(questionFinalizeTimer);
-    clearTimeout(sttFillTimer);
-    syncPlaceholder();
-    updateSendButtonState(); // FIX #9
-    
+    if (text) hardClearSTTFill(false);
+    return { text, wasFromSTT };
+  }
+
+  function send() {
+    if (busy) return;
+    const { text, wasFromSTT } = consumeComposerText();
+    if (!text) { runMode('assist', ''); return; }
     // If text came from STT (interviewer question), use answerThis mode
     // Otherwise use ask mode (user typed their own question)
     runMode(wasFromSTT ? 'answerThis' : 'ask', text);
   }
-  $('#send-btn').addEventListener('click', send);
+
+  function assistFromComposer() {
+    if (busy) return;
+    const { text } = consumeComposerText();
+    runMode('assist', text);
+  }
+
+  function answerWhatShouldISay() {
+    if (busy) return;
+    const { text } = consumeComposerText();
+    if (text) {
+      runMode('answerThis', text);
+      return;
+    }
+    if (!interviewerTurnCount) {
+      showToast(captureActive
+        ? 'Listening — wait for the question, or paste it here'
+        : 'Start listening or paste the interviewer’s question first', 2800);
+      input.focus();
+      return;
+    }
+    runMode('say', '');
+  }
+
+  document.querySelectorAll('.act').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.mode === 'say') answerWhatShouldISay();
+      else if (btn.dataset.mode === 'assist') assistFromComposer();
+      else runMode(btn.dataset.mode, '');
+    });
+  });
+
+  function stopAnswer() {
+    if (!busy) return;
+    cue.askCancel();
+    showToast('Stopped', 1200);
+  }
+  $('#send-btn').addEventListener('click', () => { if (busy) stopAnswer(); else send(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || !busy) return;
+    // Esc closes dialogs first; only stop an answer when nothing modal is open.
+    if (!$('#settings-scrim').classList.contains('hidden')) return;
+    if (!$('#onboard-scrim').classList.contains('hidden')) return;
+    if (!$('#consent-scrim').classList.contains('hidden')) return;
+    if (document.activeElement === input && input.value.trim()) return; // Esc clears typed text instead
+    e.preventDefault();
+    stopAnswer();
+  });
   input.addEventListener('keydown', (e) => {
     // Ctrl+Z / Cmd+Z: restore last question if input is empty
     if ((e.metaKey || e.ctrlKey) && e.key === 'z' && !input.value.trim()) {
@@ -516,8 +680,15 @@
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) { e.preventDefault(); send(); }
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runMode('assist', ''); }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (e.shiftKey) answerWhatShouldISay();
+      else assistFromComposer();
+    }
   });
+
+  cue.on('shortcut:assist', assistFromComposer);
+  cue.on('shortcut:say', answerWhatShouldISay);
   
   // FIX #13: Global keyboard shortcut for force-answer (Ctrl+Shift+A / Cmd+Shift+A)
   document.addEventListener('keydown', (e) => {
@@ -539,15 +710,23 @@
   const sendBtn = document.getElementById('send-btn');
   if (sendBtn) {
     const forceKey = isWindows ? 'Ctrl+Shift+A' : '⌘⇧A';
-    sendBtn.title = `Send · ${forceKey} to force answer`;
   }
 
   // Smart toggle
   const smartBtn = $('#smart-toggle');
   smartBtn.addEventListener('click', async () => {
-    settings.smart = !settings.smart;
-    smartBtn.classList.toggle('on', settings.smart);
-    await cue.settingsSet({ smart: settings.smart });
+    const previous = !!settings.smart;
+    settings.smart = !previous;
+    renderSmartPill();
+    try {
+      settings = await cue.settingsSet({ smart: settings.smart });
+      updateSmartTooltip();
+      showToast(modelToast(), 1800);
+    } catch (error) {
+      settings.smart = previous;
+      renderSmartPill();
+      showStatus('Could not save Smart mode: ' + (error?.message || String(error)));
+    }
   });
 
   // Hide / collapse
@@ -555,9 +734,80 @@
     const collapsed = $('#panel').classList.toggle('collapsed');
     $('#hide-btn').classList.toggle('collapsed', collapsed);
     $('#live-dot').style.display = collapsed ? 'none' : '';
+    document.body.classList.toggle('is-collapsed', collapsed);
+    cue.setWindowCollapsed(collapsed);
   }
   $('#hide-btn').addEventListener('click', toggleHide);
   cue.on('hide:toggle', toggleHide);
+
+  let quitRequested = false;
+  async function prepareToQuit() {
+    if (quitRequested) return;
+    quitRequested = true;
+    $('#quit-btn').disabled = true;
+    if (!scrim.classList.contains('hidden')) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+      const saved = await saveSettings();
+      if (!saved) {
+        // Stop main's unresponsive-renderer fallback while the user decides.
+        // Quitting anyway keeps the last valid on-disk file intact.
+        cue.quitCancelled();
+        const quitWithoutSaving = window.confirm(
+          'cue could not save these settings.\n\nChoose OK to quit without saving the latest edits, or Cancel to stay open and try again. Your previously saved data will remain intact.'
+        );
+        if (quitWithoutSaving) {
+          cue.quit();
+          return;
+        }
+        quitRequested = false;
+        $('#quit-btn').disabled = false;
+        return;
+      }
+    }
+    cue.quit();
+    // If shutdown is vetoed by the OS, leave the control usable.
+    setTimeout(() => {
+      quitRequested = false;
+      const quitButton = $('#quit-btn');
+      if (quitButton) quitButton.disabled = false;
+    }, 2500);
+  }
+  // cue has no dock/taskbar icon, so an accidental Quit click is hard to recover from.
+  // First click arms the button; a second click within a few seconds confirms.
+  function armConfirm(button, { label, onConfirm, replace = false, ms = 3000 }) {
+    let timer = null;
+    let labelEl = null;
+    let idleHtml = '';
+    const disarm = () => {
+      clearTimeout(timer);
+      timer = null;
+      button.classList.remove('armed');
+      if (replace) button.innerHTML = idleHtml;
+      else if (labelEl) labelEl.remove();
+      labelEl = null;
+    };
+    button.addEventListener('click', (event) => {
+      if (timer) { disarm(); onConfirm(event); return; }
+      button.classList.add('armed');
+      if (replace) {
+        idleHtml = button.innerHTML;
+        button.textContent = label;
+      } else {
+        labelEl = document.createElement('span');
+        labelEl.className = 'confirm-label';
+        labelEl.textContent = label;
+        button.appendChild(labelEl);
+      }
+      timer = setTimeout(disarm, ms);
+    });
+    button.addEventListener('blur', () => { if (timer) disarm(); });
+    button.addEventListener('keydown', (event) => { if (event.key === 'Escape' && timer) { event.stopPropagation(); disarm(); } });
+  }
+  armConfirm($('#quit-btn'), {
+    label: 'Quit?',
+    onConfirm: prepareToQuit
+  });
 
   // Stop = start/stop listening. Kick off system-audio capture straight from the click so
   // the user-gesture is fresh for getDisplayMedia (loopback capture needs it).
@@ -577,11 +827,17 @@
   // Clear transcript
   const clearTranscriptBtn = document.getElementById('clear-transcript-btn');
   if (clearTranscriptBtn) {
-    clearTranscriptBtn.addEventListener('click', async () => {
+    const clearTranscriptNow = async () => {
       // Save current input to history before clearing (for undo)
       saveToQuestionHistory(input.value);
       
-      await cue.clearTranscript();
+      try {
+        await cue.clearTranscript();
+      } catch (error) {
+        showStatus('Could not clear conversation history: ' + (error?.message || String(error)));
+        return;
+      }
+      interviewerTurnCount = 0;
       clearMessages();
       // Also clear the floating interim bar
       if (interimEl) { interimEl.textContent = ''; interimEl.classList.remove('show'); }
@@ -594,15 +850,72 @@
       
       const undoHint = isWindows ? 'Ctrl+Z to undo' : '⌘Z to undo';
       showToast(`Transcript cleared · ${undoHint}`, 3500);
+    };
+    armConfirm(clearTranscriptBtn, {
+      label: 'Click again to clear',
+      replace: true,
+      onConfirm: clearTranscriptNow
     });
   }
 
   // ---- capture: mic (renderer side) — uses AudioWorklet (modern, off-main-thread) ----
   let audioCtx = null, micStream = null, micWorklet = null;
+  let micStartAttempt = null;
+  let micRestartRequested = false;
+
+  function closeAudioContext(context) {
+    if (!context) return;
+    try {
+      const closing = context.close();
+      if (closing && typeof closing.catch === 'function') closing.catch(() => {});
+    } catch (_) { /* already closed */ }
+  }
+
+  function disconnectAudioProcessor(processor) {
+    if (!processor) return;
+    try {
+      if (processor._legacy) {
+        processor.proc.disconnect(); processor.proc.onaudioprocess = null;
+        processor.node.disconnect(); processor.sink.disconnect();
+      } else {
+        processor.disconnect();
+      }
+    } catch (_) { /* best-effort cleanup */ }
+  }
+
+  function stopMediaStream(stream) {
+    if (!stream) return;
+    try {
+      stream.getTracks().forEach((track) => {
+        try { track.stop(); } catch (_) { /* already stopped */ }
+      });
+    } catch (_) { /* malformed or already disposed stream */ }
+  }
+
+  function disposeMicAttempt(attempt) {
+    if (!attempt) return;
+    disconnectAudioProcessor(attempt.processor);
+    attempt.processor = null;
+    closeAudioContext(attempt.context);
+    attempt.context = null;
+    if (attempt.stream) {
+      stopMediaStream(attempt.stream);
+      attempt.stream = null;
+    }
+  }
+
   async function startMic() {
     if (micStream) return;
+    if (micStartAttempt) {
+      // A stop can cancel a still-pending permission request. If listening was
+      // turned back on before that request settles, queue exactly one new try.
+      if (micStartAttempt.cancelled && captureActive) micRestartRequested = true;
+      return;
+    }
+    const attempt = { cancelled: false, stream: null, context: null, processor: null };
+    micStartAttempt = attempt;
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({
+      attempt.stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
@@ -611,48 +924,57 @@
           sampleRate: 16000
         }
       });
+      if (attempt.cancelled || !captureActive) return;
       // getUserMedia can resolve with a stream that has no usable audio track
       // (e.g. a virtual/placeholder device, or a device that was unplugged
       // between permission grant and capture start). Fail loudly here instead
       // of silently wiring up an AudioWorklet to nothing — that produces the
       // "cue never hears me, no error shown" symptom with no diagnostic at all.
-      const [track] = micStream.getAudioTracks();
+      const [track] = attempt.stream.getAudioTracks();
       if (!track) {
-        micStream.getTracks().forEach((t) => t.stop());
-        micStream = null;
         showStatus('No microphone audio track was available. Check Windows Sound settings for a working default input device, then try again.');
         return;
       }
       cue.log('mic stream started: track=' + (track.label || '(no label — permission may be stale)') + ' muted=' + track.muted);
-      audioCtx = new AudioContext({ sampleRate: 16000 });
+      attempt.context = new AudioContext({ sampleRate: 16000 });
 
       // Use AudioWorklet for low-latency, off-main-thread processing
       try {
-        await audioCtx.audioWorklet.addModule('audio-worklet-processor.js');
-        const source = audioCtx.createMediaStreamSource(micStream);
-        micWorklet = new AudioWorkletNode(audioCtx, 'cue-audio-processor');
-        micWorklet.port.onmessage = (e) => {
+        await attempt.context.audioWorklet.addModule('audio-worklet-processor.js');
+        if (attempt.cancelled || !captureActive) return;
+        const source = attempt.context.createMediaStreamSource(attempt.stream);
+        attempt.processor = new AudioWorkletNode(attempt.context, 'cue-audio-processor');
+        attempt.processor.port.onmessage = (e) => {
           cue.micPcm(e.data);
         };
-        source.connect(micWorklet);
+        source.connect(attempt.processor);
         // Don't connect to destination — we just capture, don't play
         cue.log('mic AudioWorklet processor attached');
       } catch (workletErr) {
+        if (attempt.cancelled || !captureActive) return;
         // Fallback to ScriptProcessor if AudioWorklet fails (shouldn't happen in Electron 33+)
         cue.log('AudioWorklet failed, falling back to ScriptProcessor: ' + workletErr.message);
-        const micNode = audioCtx.createMediaStreamSource(micStream);
-        const micProc = audioCtx.createScriptProcessor(4096, 1, 1);
-        const sink = audioCtx.createGain(); sink.gain.value = 0;
-        micNode.connect(micProc); micProc.connect(sink); sink.connect(audioCtx.destination);
+        const micNode = attempt.context.createMediaStreamSource(attempt.stream);
+        const micProc = attempt.context.createScriptProcessor(4096, 1, 1);
+        const sink = attempt.context.createGain(); sink.gain.value = 0;
+        micNode.connect(micProc); micProc.connect(sink); sink.connect(attempt.context.destination);
         micProc.onaudioprocess = (e) => {
           const f = e.inputBuffer.getChannelData(0);
           const out = new Int16Array(f.length);
           for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
           cue.micPcm(out.buffer);
         };
-        micWorklet = { _legacy: true, proc: micProc, node: micNode, sink };
+        attempt.processor = { _legacy: true, proc: micProc, node: micNode, sink };
       }
+      if (attempt.cancelled || !captureActive) return;
+      micStream = attempt.stream;
+      audioCtx = attempt.context;
+      micWorklet = attempt.processor;
+      attempt.stream = null;
+      attempt.context = null;
+      attempt.processor = null;
     } catch (err) {
+      if (attempt.cancelled || !captureActive) return;
       const message = err && err.message ? err.message : String(err);
       const name = err && err.name;
       cue.log('mic error: ' + name + ' — ' + message);
@@ -671,20 +993,27 @@
       } else {
         showStatus('Microphone capture could not be started. Check your mic permissions and try again.');
       }
+    } finally {
+      disposeMicAttempt(attempt);
+      if (micStartAttempt === attempt) micStartAttempt = null;
+      const shouldRestart = micRestartRequested && captureActive && !micStream;
+      micRestartRequested = false;
+      // If capture was turned off and back on while an earlier permission
+      // request was still pending, start the replacement attempt now.
+      if (shouldRestart) void startMic();
     }
   }
   function stopMic() {
-    if (micWorklet) {
-      if (micWorklet._legacy) {
-        micWorklet.proc.disconnect(); micWorklet.proc.onaudioprocess = null;
-        micWorklet.node.disconnect(); micWorklet.sink.disconnect();
-      } else {
-        micWorklet.disconnect();
-      }
-      micWorklet = null;
+    micRestartRequested = false;
+    if (micStartAttempt) {
+      micStartAttempt.cancelled = true;
+      disposeMicAttempt(micStartAttempt);
     }
-    if (audioCtx) { audioCtx.close(); audioCtx = null; }
-    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+    disconnectAudioProcessor(micWorklet);
+    micWorklet = null;
+    closeAudioContext(audioCtx);
+    audioCtx = null;
+    if (micStream) { stopMediaStream(micStream); micStream = null; }
   }
 
   // ---- capture: system/meeting audio (getDisplayMedia loopback, in cue's process) ----
@@ -694,24 +1023,34 @@
     // capture:state handler. getDisplayMedia is async, so `if (sysStream) return` alone loses the
     // race and can open a second loopback stream that is then orphaned.
     if (sysStream || sysStarting) return;
-    sysStarting = true;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
       cue.log('system audio unavailable: getDisplayMedia not supported');
       showStatus('Meeting audio capture is not available on this device build.');
       return;
     }
+    sysStarting = true;
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
 
-      stream.getVideoTracks().forEach((t) => t.stop()); // we only want the audio
-      const tracks = stream.getAudioTracks();
+      // The macOS native picker may couple system audio to the selected display
+      // capture session, so keep its video track alive (but never render it).
+      if (!isMac) stream.getVideoTracks().forEach((track) => track.stop());
+      const tracks = stream.getAudioTracks().filter((track) => track.readyState === 'live');
       if (!tracks.length) {
-        cue.log('system audio: no loopback track on this platform');
+        cue.log('system audio: no live loopback track on this platform');
         stream.getTracks().forEach((t) => t.stop());
         showStatus(cue.platform === 'win32'
           ? 'No system-audio loopback track detected. Make sure "Share audio" is checked in the screen share dialog, and that your audio device is not in exclusive mode.'
-          : 'No system-audio loopback track detected. Meeting audio needs macOS 14.4+ — your screen and microphone still work.');
+          : 'Meeting audio was not available. On macOS 15 or newer, choose a screen in the system picker and allow system audio. Your microphone still works.');
         return;
+      }
+      for (const track of tracks) {
+        track.addEventListener('ended', () => {
+          if (sysStream === stream) {
+            showStatus('Meeting audio stopped. Start listening again and reselect system audio.');
+            stopSystemAudio();
+          }
+        }, { once: true });
       }
       sysStream = stream;
       sysCtx = new AudioContext({ sampleRate: 16000 });
@@ -776,7 +1115,6 @@
       speaking:     'Speech detected',
       transcribing: 'Transcribing…'
     };
-    dot.title = labels[dotState] || '';
   }
 
   let sttState = 'disconnected';
@@ -928,8 +1266,9 @@
 
   // ---- events from main --------------------------------------------------
   cue.on('capture:state', ({ active, streaming, mode }) => {
+    captureActive = !!active;
     setLiveDotState(active ? 'idle' : 'off');
-    $('#stop-btn').classList.toggle('active', active);
+    updateListeningControl(active);
     // FIX #4: Add .listening class to composer when capture is active
     composer.classList.toggle('listening', active);
     // Update history button to show active state when listening
@@ -953,8 +1292,6 @@
       }
       // Don't auto-close sidebar — let user keep it open if they want
     }
-    updateSttStatus({ active, streaming });
-    if (active) { startMic(); } else { stopMic(); stopSystemAudio(); }
     if (active && mode === 'local') {
       sttState = 'local';
       const label = document.getElementById('stt-status');
@@ -1040,8 +1377,6 @@
         label.textContent = localLabels[status] || status;
         label.className = 'stt-status stt-' + sttState;
       }
-      if (status === 'loading') $('#stop-btn').classList.add('active');
-      if (status === 'off' || status === 'error') $('#stop-btn').classList.remove('active');
       if (status === 'loading' || status === 'transcribing' || status === 'stopping') setLiveDotState('transcribing');
       if (status === 'ready') setLiveDotState('idle');
       if (status === 'off') setLiveDotState('off');
@@ -1056,19 +1391,21 @@
   cue.on('vad:state', ({ channel, speaking }) => {
     setLiveDotState(speaking ? 'speaking' : 'idle');
   });
-  cue.on('llm:start', ({ userBubble, small, category }) => {
-    responseCount++;
-    if (responseCount > MAX_RESPONSES) {
-      const oldest = messages.querySelector('.response-group');
-      if (oldest) oldest.remove();
-      responseCount = MAX_RESPONSES;
-    }
+  cue.on('llm:start', ({ userBubble, small, category, mode }) => {
+    setEmptyStateVisible(false);
     const group = document.createElement('div');
     group.className = 'response-group';
-    const sep = document.createElement('div');
-    sep.className = 'response-sep';
-    sep.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    group.appendChild(sep);
+    const meta = document.createElement('div');
+    meta.className = 'response-meta';
+    const responseLabel = document.createElement('span');
+    responseLabel.className = 'response-label';
+    responseLabel.textContent = ['say', 'answerThis'].includes(mode) ? 'Say this' : 'Cue';
+    const time = document.createElement('time');
+    time.className = 'response-time';
+    time.dateTime = new Date().toISOString();
+    time.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    meta.append(responseLabel, time);
+    group.appendChild(meta);
     if (userBubble) {
       const b = document.createElement('div');
       b.className = 'user-bubble';
@@ -1083,29 +1420,68 @@
     }
     aiEl = document.createElement('div');
     aiEl.className = 'ai-text' + (small ? ' small' : '');
-    aiEl.dataset.raw = '';
+    currentResponseText = '';
+    pendingTokens = '';
+    streamingTextNode = document.createTextNode('');
     caretEl = document.createElement('span');
     caretEl.className = 'ai-caret';
+    aiEl.appendChild(streamingTextNode);
     aiEl.appendChild(caretEl);
     group.appendChild(aiEl);
+    const responseActions = document.createElement('div');
+    responseActions.className = 'response-actions';
+    const copyButton = document.createElement('button');
+    copyButton.type = 'button';
+    copyButton.className = 'response-copy';
+    const copyGlyph = document.createElement('span');
+    copyGlyph.className = 'copy-glyph';
+    copyGlyph.setAttribute('aria-hidden', 'true');
+    copyGlyph.innerHTML = icon('copy', { size: 13 });
+    const copyLabel = document.createElement('span');
+    copyLabel.textContent = 'Copy';
+    copyButton.append(copyGlyph, copyLabel);
+    copyButton.disabled = true;
+    let copyResetTimer = null;
+    copyButton.addEventListener('click', async () => {
+      const copied = await copyText(group.dataset.responseText || '');
+      showToast(copied ? 'Answer copied' : 'Could not copy answer', 1600);
+      if (!copied) return;
+      copyButton.classList.add('copied');
+      copyGlyph.innerHTML = icon('check', { size: 13, stroke: 2.4 });
+      copyLabel.textContent = 'Copied';
+      clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyButton.classList.remove('copied');
+        copyGlyph.innerHTML = icon('copy', { size: 13 });
+        copyLabel.textContent = 'Copy';
+      }, 1600);
+    });
+    responseActions.appendChild(copyButton);
+    group.appendChild(responseActions);
     messages.appendChild(group);
-    // Use requestAnimationFrame so the DOM is fully updated before scrolling
+    activeResponseGroup = group;
+    activeCopyButton = copyButton;
+    // A new answer is an explicit navigation event. During streaming, follow
+    // only while the user remains near the bottom so reading older text wins.
     requestAnimationFrame(() => {
-      if (sep && sep.isConnected) sep.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (group.isConnected) group.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
     setBusy(true);
   });
   cue.on('llm:token', ({ text }) => appendToken(text));
-  cue.on('llm:done', () => { finalizeAi(); setBusy(false); });
+  cue.on('llm:done', (info) => { finalizeAi(!!(info && info.cancelled)); setBusy(false); });
   cue.on('llm:error', ({ message }) => {
     if (!aiEl) startAi(true);
-    aiEl.dataset.raw = message; finalizeAi(); setBusy(false);
+    pendingTokens += message;
+    finalizeAi();
+    setBusy(false);
   });
   cue.on('transcript', ({ channel, text }) => {
     if (!text || text.trim().length < 2 || /^[?!.,;:\-…]+$/.test(text.trim())) return;
     appendTranscriptHistoryTurn(channel, text, false);
     // Auto-fill the input box with Them (interviewer) speech
     if (channel === 'them') {
+      interviewerTurnCount++;
       cancelSoftClear(); // Interviewer is speaking, cancel any pending clear
       autoFillInputFromSTT(text);
     } else {
@@ -1176,10 +1552,44 @@
       const loaded = fields[el.dataset.field];
       el.classList.toggle('loaded', loaded);
       el.classList.toggle('missing', !loaded);
-      el.title = loaded
-        ? el.textContent.trim() + ' loaded'
-        : el.textContent.trim() + ' not set — add in Settings';
     });
+  }
+
+  // ---- Fast / Smart model pill -------------------------------------------
+  let shortcutInfo = {};
+  let chatWheelActive = false;
+  const FALLBACK_SHORTCUTS = {
+    assist: 'CommandOrControl+Return',
+    say: 'CommandOrControl+Shift+Return',
+    leetcode: 'CommandOrControl+H',
+    smart: 'CommandOrControl+Shift+M',
+    scrollUp: 'CommandOrControl+Shift+Up',
+    scrollDown: 'CommandOrControl+Shift+Down',
+    hide: 'CommandOrControl+Shift+/',
+    quit: 'CommandOrControl+Shift+X'
+  };
+  const { formatAccelerator } = window.CueShortcutFormat;
+  const shortcutParts = (name) => formatAccelerator((shortcutInfo[name] || {}).accelerator || FALLBACK_SHORTCUTS[name], isMac);
+  const shortcutText = (name) => shortcutParts(name).join(isMac ? '' : '+');
+
+  function activeModelName() {
+    const m = (settings && settings.models && settings.models[settings.provider]) || {};
+    return (settings && settings.smart ? m.smart : m.fast) || '';
+  }
+  const shortModelName = (id) => String(id || '').replace(/^models\//, '').replace(/^gemini-/, '');
+  function modelToast() {
+    const tier = settings && settings.smart ? 'Smart' : 'Fast';
+    return tier + (activeModelName() ? ' · ' + activeModelName() : '');
+  }
+
+  function renderSmartPill() {
+    if (!settings) return;
+    const on = !!settings.smart;
+    smartBtn.classList.toggle('on', on);
+    smartBtn.setAttribute('aria-pressed', String(on));
+    smartBtn.querySelector('.smart-label').textContent = on ? 'Smart' : 'Fast';
+    smartBtn.querySelector('.smart-model').textContent = shortModelName(activeModelName());
+    smartBtn.querySelector('.smart-keys').textContent = shortcutText('smart');
   }
 
   function updateSmartTooltip() {
@@ -1187,9 +1597,79 @@
     const m = settings.models[settings.provider] || { fast: '', smart: '' };
     const fast = m.fast || 'fast model';
     const smart = m.smart || 'smart model';
-    const btn = document.getElementById('smart-toggle');
-    if (btn) btn.title = 'Fast: ' + fast + ' · Smart: ' + smart + ' (higher quality, ~2× slower)';
+    renderSmartPill();
   }
+
+  // The always-visible shortcut legend, plus matching hints on the buttons.
+  const LEGEND = [
+    { name: 'assist', label: 'Assist' },
+    { name: 'say', label: 'What to say' },
+    { name: 'leetcode', label: 'Solve screen' },
+    { name: 'smart', label: 'Fast / Smart' },
+    { name: 'scrollUp', also: 'scrollDown', label: 'Scroll chat' },
+    { keys: ['Alt', 'Wheel'], label: 'Scroll anywhere', needs: 'chatWheel' },
+    { name: 'hide', label: 'Hide' },
+    { name: 'quit', label: 'Quit' }
+  ];
+  function renderShortcutBar() {
+    const bar = $('#shortcut-bar');
+    if (!bar) return;
+    bar.textContent = '';
+    for (const item of LEGEND) {
+      const entry = document.createElement('span');
+      entry.className = 'sc';
+      entry.setAttribute('role', 'listitem');
+      if (item.needs === 'chatWheel' && !chatWheelActive) entry.classList.add('off');
+      const info = shortcutInfo[item.name];
+      const alsoInfo = item.also ? shortcutInfo[item.also] : null;
+      if ((info && info.registered === false) || (alsoInfo && alsoInfo.registered === false)) {
+        entry.classList.add('off');
+      }
+      const keys = document.createElement('span');
+      keys.className = 'sc-keys';
+      for (const part of (item.keys || shortcutParts(item.name))) {
+        const cap = document.createElement('kbd');
+        cap.textContent = part;
+        keys.appendChild(cap);
+      }
+      if (item.also) {
+        // Pair like Up/Down share their modifiers: show "Ctrl Shift ↑ / ↓".
+        const slash = document.createElement('span');
+        slash.className = 'sc-or';
+        slash.textContent = '/';
+        const alt = document.createElement('kbd');
+        alt.textContent = shortcutParts(item.also).slice(-1)[0] || '';
+        keys.append(slash, alt);
+      }
+      const label = document.createElement('span');
+      label.className = 'sc-label';
+      label.textContent = item.label;
+      entry.append(keys, label);
+      bar.appendChild(entry);
+    }
+    const sayHintEl = document.getElementById('say-shortcut-hint');
+    const assistHintEl = document.getElementById('assist-shortcut-hint');
+    if (sayHintEl) sayHintEl.textContent = shortcutText('say');
+    if (assistHintEl) assistHintEl.textContent = shortcutText('assist');
+    const help = $('#model-shortcut-help');
+    if (help) help.textContent = 'Switch between Fast and Smart anytime with ' + shortcutText('smart') + ', or the pill under the input box.';
+    renderSmartPill();
+  }
+
+  // Global scroll hotkeys: scroll the chat even while another app has focus.
+  cue.on('chat:scroll', ({ direction, pixels }) => {
+    if (!scrim.classList.contains('hidden') || $('#panel').classList.contains('collapsed')) return;
+    const delta = Number.isFinite(pixels) ? pixels : direction * Math.max(80, messages.clientHeight * 0.25);
+    if (!canScroll(messages, delta)) return;
+    messages.scrollBy({ top: delta, behavior: 'instant' });
+  });
+
+  cue.on('smart:changed', ({ smart }) => {
+    if (!settings) return;
+    settings.smart = !!smart;
+    updateSmartTooltip();
+    showToast(modelToast(), 1800);
+  });
 
   // ---- microphone permission banner --------------------------------------
   function showMicPermissionBanner() {
@@ -1222,52 +1702,163 @@
 
   // ---- settings ----------------------------------------------------------
   const scrim = $('#settings-scrim');
-  function openSettings() { fillSettings(); scrim.classList.remove('hidden'); }
-  async function closeSettings() {
-    if (await saveSettings()) scrim.classList.add('hidden');
+  let settingsSaveTimer = null;
+  let settingsSaveInFlight = null;
+  let secretEditRevision = 0;
+
+  const SECRET_MASK = '••••••••';
+  const SECRET_KEY_FIELDS = Object.freeze({
+    openai: '#key-openai',
+    anthropic: '#key-anthropic',
+    gemini: '#key-gemini',
+    deepgram: '#key-deepgram',
+    custom: '#key-custom',
+    groq: '#key-groq',
+    minimax: '#key-minimax',
+    azure: '#key-azure',
+  });
+
+  for (const [provider, selector] of Object.entries(SECRET_KEY_FIELDS)) {
+    const field = $(selector);
+    field.dataset.secretProvider = provider;
+    field.dataset.emptyPlaceholder = field.placeholder;
+    field.addEventListener('focus', () => {
+      if (field.dataset.secretDirty !== 'true' && field.value === SECRET_MASK) field.select();
+    });
+    field.addEventListener('input', () => {
+      field.dataset.secretDirty = 'true';
+      field.dataset.secretRevision = String(++secretEditRevision);
+      // A timer created by another setting must never persist a half-typed key.
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+      const status = $('#s-status');
+      if (status) status.textContent = 'API key changed — saved when you leave the field.';
+    });
   }
+
+  function fillSecretKeyInput(provider) {
+    const configured = settings.apiKeyConfigured || {};
+    const field = $(SECRET_KEY_FIELDS[provider]);
+    if (!field) return;
+    const isConfigured = !!configured[provider];
+    field.value = isConfigured ? SECRET_MASK : '';
+    field.dataset.secretDirty = 'false';
+    field.dataset.secretRevision = String(secretEditRevision);
+    field.dataset.secretConfigured = String(isConfigured);
+    field.placeholder = isConfigured
+      ? 'Saved on this device — type to replace'
+      : field.dataset.emptyPlaceholder;
+  }
+
+  function fillSecretKeyInputs() {
+    for (const provider of Object.keys(SECRET_KEY_FIELDS)) fillSecretKeyInput(provider);
+  }
+
+  function applyTextSize() {
+    document.documentElement.dataset.textSize = (settings && settings.textSize) || 'comfortable';
+  }
+
   function openSettings() {
+    if (!scrim.classList.contains('hidden')) return;
     fillSettings();
     scrim.classList.remove('hidden');
     refreshWhisperModels();
   }
-  function closeSettings() { saveSettings(); scrim.classList.add('hidden'); }
+
+  async function closeSettings() {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
+    if (await saveSettings()) scrim.classList.add('hidden');
+  }
+
+  function scheduleSettingsSave() {
+    clearTimeout(settingsSaveTimer);
+    const status = $('#s-status');
+    if (status) status.textContent = 'Saving locally…';
+    settingsSaveTimer = setTimeout(async () => {
+      settingsSaveTimer = null;
+      await saveSettings();
+    }, 700);
+  }
+
   $('#more-btn').addEventListener('click', openSettings);
   $('#s-close').addEventListener('click', () => { void closeSettings(); });
   scrim.addEventListener('click', (e) => { if (e.target === scrim) void closeSettings(); });
+  const settingsPanel = $('#settings');
+  if (settingsPanel) {
+    settingsPanel.addEventListener('input', (event) => {
+      if (event.target.matches('[data-secret-provider]')) return;
+      if (event.target.matches('input, textarea, select')) scheduleSettingsSave();
+    });
+    settingsPanel.addEventListener('change', (event) => {
+      if (event.target.matches('input, textarea, select')) scheduleSettingsSave();
+    });
+  }
 
   // Tab switching
-  document.querySelectorAll('.s-tab').forEach((tab) => {
+  const settingsTabs = [...document.querySelectorAll('.s-tab')];
+  const syncTabAria = () => {
+    settingsTabs.forEach((t) => {
+      const on = t.classList.contains('on');
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+    });
+  };
+  $('.s-tabs').setAttribute('role', 'tablist');
+  settingsTabs.forEach((tab) => {
+    tab.setAttribute('role', 'tab');
+    const pane = document.querySelector(`.s-tab-pane[data-pane="${tab.dataset.tab}"]`);
+    if (pane) {
+      pane.setAttribute('role', 'tabpanel');
+      tab.id = 's-tab-' + tab.dataset.tab;
+      pane.setAttribute('aria-labelledby', tab.id);
+    }
     tab.addEventListener('click', async () => {
       if (tab.classList.contains('on')) return;
       if (!(await saveSettings())) return;
-      document.querySelectorAll('.s-tab').forEach(t => t.classList.remove('on'));
+      settingsTabs.forEach(t => t.classList.remove('on'));
       document.querySelectorAll('.s-tab-pane').forEach(p => p.classList.add('hidden'));
       tab.classList.add('on');
-      const pane = document.querySelector(`.s-tab-pane[data-pane="${tab.dataset.tab}"]`);
-      if (pane) pane.classList.remove('hidden');
+      const target = document.querySelector(`.s-tab-pane[data-pane="${tab.dataset.tab}"]`);
+      if (target) { target.classList.remove('hidden'); target.scrollTop = 0; }
+      syncTabAria();
+    });
+    tab.addEventListener('keydown', (event) => {
+      const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+      const jump = event.key === 'Home' ? 0 : event.key === 'End' ? settingsTabs.length - 1 : null;
+      if (!step && jump === null) return;
+      event.preventDefault();
+      const index = settingsTabs.indexOf(tab);
+      const next = settingsTabs[jump !== null ? jump : (index + step + settingsTabs.length) % settingsTabs.length];
+      next.focus();
+      next.click();
     });
   });
+  syncTabAria();
 
+  // Keep the Keys tab short: only the selected provider's key (and its extras) is shown
+  // up front; every other key moves into the collapsed "Other keys" section. Rows are
+  // moved, not cloned, so ids and the secret-field handling keep working untouched.
   function updateCustomProviderFields() {
-    $('#custom-endpoint-settings').classList.toggle('hidden', settings.provider !== 'custom');
+    const provider = settings.provider;
+    const slot = $('#active-key-slot');
+    const others = $('#other-keys-body');
+    slot.querySelectorAll('[data-key-row]').forEach((row) => others.appendChild(row));
+    const row = others.querySelector('[data-key-row="' + provider + '"]');
+    if (row) slot.appendChild(row);
+    $('#custom-endpoint-settings').classList.toggle('hidden', provider !== 'custom');
+    $('#minimax-extra').classList.toggle('hidden', provider !== 'minimax');
+    $('#azure-extra').classList.toggle('hidden', provider !== 'azure');
   }
 
   function fillSettings() {
     // Keys tab
     document.querySelectorAll('#provider-seg button').forEach((b) => b.classList.toggle('on', b.dataset.provider === settings.provider));
-    $('#key-openai').value = settings.apiKeys.openai || '';
-    $('#key-anthropic').value = settings.apiKeys.anthropic || '';
-    $('#key-gemini').value = settings.apiKeys.gemini || '';
-    $('#key-deepgram').value = settings.apiKeys.deepgram || '';
-    $('#key-custom').value = settings.apiKeys.custom || '';
+    fillSecretKeyInputs();
     $('#base-url').value = settings.baseUrl || '';
     updateCustomProviderFields();
     $('#key-ollama').value = settings.apiKeys.ollama || '';
-    $('#key-groq').value = settings.apiKeys.groq || '';
-    $('#key-minimax').value = settings.apiKeys.minimax || '';
     document.querySelectorAll('#minimax-region-seg button').forEach((b) => b.classList.toggle('on', b.dataset.region === (settings.minimaxRegion || 'global_en')));
-    $('#key-azure').value = settings.apiKeys.azure || '';
     $('#azure-endpoint').value = settings.azureEndpoint || '';
     const m = settings.models[settings.provider] || { fast: '', smart: '' };
     $('#model-fast').value = m.fast; $('#model-smart').value = m.smart;
@@ -1294,6 +1885,12 @@
     // Q&A tab
     $('#salary-target').value = settings.salaryTarget || '';
     $('#questions-to-ask').value = settings.questionsToAsk || '';
+    document.querySelectorAll('#response-detail-seg button').forEach((button) => {
+      button.classList.toggle('on', button.dataset.responseDetail === (settings.responseDetail || 'balanced'));
+    });
+    document.querySelectorAll('#text-size-seg button').forEach((button) => {
+      button.classList.toggle('on', button.dataset.textSize === (settings.textSize || 'comfortable'));
+    });
   }
 
   // Whoever cue has been told it may answer questions for. Empty is the normal
@@ -1319,7 +1916,6 @@
       row.className = 's-caller';
       const label = document.createElement('span');
       label.textContent = name + ' — ' + (allowed.length ? allowed.join(' + ') : 'denied');
-      label.title = id;
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = 'Forget';
@@ -1338,7 +1934,8 @@
     if (!res || res.canceled) return;
     if (res.error) { showStatus('Resume import failed: ' + res.error); return; }
     $('#resume-text').value = res.text || '';
-    showStatus('Imported ' + res.fileName + ' — press Save to keep it.');
+    scheduleSettingsSave();
+    showStatus('Imported ' + res.fileName + ' — saving locally.');
   });
   const uploadJdBtn = document.getElementById('upload-jd-btn');
   if (uploadJdBtn) uploadJdBtn.addEventListener('click', async () => {
@@ -1346,17 +1943,24 @@
     if (!res || res.canceled) return;
     if (res.error) { showStatus('Job description import failed: ' + res.error); return; }
     $('#job-description').value = res.text || '';
-    showStatus('Imported ' + res.fileName + ' — press Save to keep it.');
+    scheduleSettingsSave();
+    showStatus('Imported ' + res.fileName + ' — saving locally.');
   });
 
   function statusText() {
-    const k = settings.apiKeys;
+    const k = settings.apiKeys || {};
+    const configured = settings.apiKeyConfigured || {};
     const labels = { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Gemini', deepgram: 'Deepgram', custom: 'Custom', ollama: 'Ollama', groq: 'Groq', minimax: 'MiniMax', azure: 'Azure AI Foundry' };
-    const has = Object.keys(labels).filter((p) => k[p]).map((p) => labels[p]);
+    const hasKey = (provider) => {
+      if (provider === 'ollama') return !!k.ollama;
+      const field = $(SECRET_KEY_FIELDS[provider]);
+      const pending = field && field.dataset.secretDirty === 'true' && field.value.trim() && field.value !== SECRET_MASK;
+      return !!configured[provider] || !!pending;
+    };
     // 'auto' walks the same fallback chain src/stt.js builds; an explicit choice
     // is reported as-is so the status line matches what will actually be used.
     const selectedSttProvider = settings.sttProvider || 'auto';
-    const automaticStt = k.deepgram ? 'Deepgram (streaming)' : (k.openai ? 'OpenAI Realtime' : (k.groq ? 'Groq Whisper' : (k.gemini ? 'Gemini (batch)' : 'none')));
+    const automaticStt = hasKey('deepgram') ? 'Deepgram (streaming)' : (hasKey('openai') ? 'OpenAI Realtime' : (hasKey('groq') ? 'Groq Whisper' : (hasKey('gemini') ? 'Gemini (batch)' : 'none')));
     const stt = selectedSttProvider === 'auto' ? automaticStt : selectedSttProvider;
     const ready = [
       settings.resumeText ? '✓ resume' : null,
@@ -1367,7 +1971,8 @@
     return `${labels[settings.provider] || settings.provider} · STT: ${stt}` + (ready.length ? ' · ' + ready.join(' · ') : '');
   }
 
-  document.querySelectorAll('#provider-seg button').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('#provider-seg button').forEach((b) => b.addEventListener('click', async () => {
+    if (settings.provider !== b.dataset.provider && !(await saveSettings())) return;
     settings.provider = b.dataset.provider;
     document.querySelectorAll('#provider-seg button').forEach((x) => x.classList.toggle('on', x === b));
     updateCustomProviderFields();
@@ -1375,10 +1980,12 @@
     $('#model-fast').value = m.fast; $('#model-smart').value = m.smart;
     $('#s-status').textContent = statusText();
     updateSmartTooltip();
+    scheduleSettingsSave();
   }));
   document.querySelectorAll('#minimax-region-seg button').forEach((b) => b.addEventListener('click', () => {
     settings.minimaxRegion = b.dataset.region;
     document.querySelectorAll('#minimax-region-seg button').forEach((x) => x.classList.toggle('on', x === b));
+    scheduleSettingsSave();
   }));
 
   document.querySelectorAll('#stt-provider-seg button').forEach((button) => button.addEventListener('click', () => {
@@ -1387,6 +1994,20 @@
       candidate.classList.toggle('on', candidate === button);
     });
     $('#s-status').textContent = statusText();
+    scheduleSettingsSave();
+  }));
+
+  document.querySelectorAll('#response-detail-seg button').forEach((button) => button.addEventListener('click', () => {
+    settings.responseDetail = button.dataset.responseDetail;
+    document.querySelectorAll('#response-detail-seg button').forEach((candidate) => candidate.classList.toggle('on', candidate === button));
+    scheduleSettingsSave();
+  }));
+
+  document.querySelectorAll('#text-size-seg button').forEach((button) => button.addEventListener('click', () => {
+    settings.textSize = button.dataset.textSize;
+    document.querySelectorAll('#text-size-seg button').forEach((candidate) => candidate.classList.toggle('on', candidate === button));
+    applyTextSize();
+    scheduleSettingsSave();
   }));
 
   function formatBytes(bytes) {
@@ -1435,7 +2056,6 @@
       runtimeBadge.textContent = whisperOverview.runtime.available
         ? `Ready · v${whisperOverview.runtime.version} · ${whisperOverview.runtime.target}`
         : 'Not prepared';
-      runtimeBadge.title = whisperOverview.runtime.message || '';
 
       const select = $('#whisper-model');
       select.innerHTML = '';
@@ -1530,41 +2150,67 @@
   cue.on('whisper:models-changed', () => refreshWhisperModels());
 
   async function saveSettings() {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
+    // More than one UI event can queue behind the same save. Re-check the lock
+    // after each await so only one settings write can ever be in flight.
+    while (settingsSaveInFlight) await settingsSaveInFlight.catch(() => {});
     // Keys
-    settings.apiKeys.openai = $('#key-openai').value.trim();
-    settings.apiKeys.anthropic = $('#key-anthropic').value.trim();
-    settings.apiKeys.gemini = $('#key-gemini').value.trim();
-    settings.apiKeys.deepgram = $('#key-deepgram').value.trim();
-    settings.apiKeys.custom = $('#key-custom').value.trim();
-    settings.baseUrl = $('#base-url').value.trim();
-    settings.apiKeys.ollama = $('#key-ollama').value.trim();
-    settings.apiKeys.groq = $('#key-groq').value.trim();
-    settings.apiKeys.minimax = $('#key-minimax').value.trim();
-    settings.apiKeys.azure = $('#key-azure').value.trim();
-    settings.azureEndpoint = $('#azure-endpoint').value.trim();
-    if (!settings.models[settings.provider]) settings.models[settings.provider] = {};
-    settings.models[settings.provider].fast = $('#model-fast').value.trim();
-    settings.models[settings.provider].smart = $('#model-smart').value.trim();
-    // Transcription
-    if (!settings.localWhisper) settings.localWhisper = {};
-    settings.localWhisper.modelId = $('#whisper-model').value || settings.localWhisper.modelId || 'base.en';
-    settings.localWhisper.language = $('#whisper-language').value || 'auto';
-    settings.localWhisper.threads = Math.max(0, Math.min(64, Number.parseInt($('#whisper-threads').value, 10) || 0));
-    // Profile
-    settings.resumeText = $('#resume-text').value.trim();
-    settings.jobDescription = $('#job-description').value.trim();
-    // Interview Prep
-    settings.starStories = $('#star-stories').value.trim();
-    settings.whyCompany = $('#why-company').value.trim();
-    settings.whyLeaving = $('#why-leaving').value.trim();
-    settings.workStyle = $('#work-style').value.trim();
-    // Style tab
-    settings.aiRules = $('#ai-rules').value.trim();
-    // Q&A
-    settings.salaryTarget = $('#salary-target').value.trim();
-    settings.questionsToAsk = $('#questions-to-ask').value.trim();
+    const apiKeyPatch = { ollama: $('#key-ollama').value.trim() };
+    const changedSecretProviders = [];
+    for (const [provider, selector] of Object.entries(SECRET_KEY_FIELDS)) {
+      const field = $(selector);
+      if (field.dataset.secretDirty !== 'true') continue;
+      const value = field.value.trim();
+      apiKeyPatch[provider] = value === SECRET_MASK ? '' : value;
+      changedSecretProviders.push({ provider, revision: field.dataset.secretRevision });
+    }
+    const selectedProvider = document.querySelector('#provider-seg button.on')?.dataset.provider || settings.provider;
+    const selectedSttProvider = document.querySelector('#stt-provider-seg button.on')?.dataset.sttProvider || settings.sttProvider || 'auto';
+    const selectedMinimaxRegion = document.querySelector('#minimax-region-seg button.on')?.dataset.region || settings.minimaxRegion || 'global_en';
+    const responseDetailButton = document.querySelector('#response-detail-seg button.on');
+    const textSizeButton = document.querySelector('#text-size-seg button.on');
+    // Build a sparse patch from the current controls. Never replay a stale full
+    // settings snapshot over changes made while an earlier save was in flight.
+    const settingsPatch = {
+      provider: selectedProvider,
+      sttProvider: selectedSttProvider,
+      minimaxRegion: selectedMinimaxRegion,
+      apiKeys: apiKeyPatch,
+      baseUrl: $('#base-url').value.trim(),
+      azureEndpoint: $('#azure-endpoint').value.trim(),
+      models: {
+        [selectedProvider]: {
+          fast: $('#model-fast').value.trim(),
+          smart: $('#model-smart').value.trim(),
+        },
+      },
+      localWhisper: {
+        modelId: $('#whisper-model').value || settings.localWhisper?.modelId || 'base.en',
+        language: $('#whisper-language').value || 'auto',
+        threads: Math.max(0, Math.min(64, Number.parseInt($('#whisper-threads').value, 10) || 0)),
+      },
+      resumeText: $('#resume-text').value.trim(),
+      jobDescription: $('#job-description').value.trim(),
+      starStories: $('#star-stories').value.trim(),
+      whyCompany: $('#why-company').value.trim(),
+      whyLeaving: $('#why-leaving').value.trim(),
+      workStyle: $('#work-style').value.trim(),
+      aiRules: $('#ai-rules').value.trim(),
+      salaryTarget: $('#salary-target').value.trim(),
+      questionsToAsk: $('#questions-to-ask').value.trim(),
+      responseDetail: responseDetailButton?.dataset.responseDetail || settings.responseDetail || 'balanced',
+      textSize: textSizeButton?.dataset.textSize || settings.textSize || 'comfortable',
+    };
     try {
-      settings = await cue.settingsSet(settings);
+      settingsSaveInFlight = cue.settingsSet(settingsPatch);
+      settings = await settingsSaveInFlight;
+      for (const { provider, revision } of changedSecretProviders) {
+        const field = $(SECRET_KEY_FIELDS[provider]);
+        if (field?.dataset.secretDirty === 'true' && field.dataset.secretRevision === revision) {
+          fillSecretKeyInput(provider);
+        }
+      }
       $('#s-status').textContent = statusText();
       updatePrepStatus();
       updateSmartTooltip();
@@ -1574,41 +2220,159 @@
       $('#s-status').textContent = message;
       $('#base-url').focus();
       return false;
+    } finally {
+      settingsSaveInFlight = null;
     }
   }
 
-  // ---- example conversation (matches the reference screenshot) ------------
-  function showExample() {
-    clearMessages();
-    addUserBubble('What should I say?');
-    const ai = document.createElement('div');
-    ai.className = 'ai-text';
-    ai.textContent = '“A discounted cash flow model values a company by projecting future free cash flows and discounting them to present value using the weighted average cost of capital.”';
-    messages.appendChild(ai);
+  // Register only after the settings save machinery is initialized, so an
+  // unusually early OS/global quit cannot hit temporal-dead-zone state.
+  cue.on('app:prepare-quit', prepareToQuit);
+
+  // ---- response text zoom ------------------------------------------------
+  // Ctrl/Cmd +/-/0 resizes only the answer text, never the rest of the window. A
+  // frameless window has no menu, so Chromium's built-in zoom shortcuts never fire.
+  const ZOOM_KEY = 'cue-response-zoom';
+  let zoomFactor = 1;
+  function applyZoom(next, announce) {
+    zoomFactor = next;
+    document.documentElement.style.setProperty('--ai-zoom', String(zoomFactor));
+    try { localStorage.setItem(ZOOM_KEY, String(zoomFactor)); } catch (_) { /* storage unavailable */ }
+    if (announce) showToast('Text ' + Math.round(zoomFactor * 100) + '%', 1200);
   }
+  try {
+    const saved = parseFloat(localStorage.getItem(ZOOM_KEY));
+    if (Number.isFinite(saved)) applyZoom(window.CueZoom.clamp(saved), false);
+  } catch (_) { /* first run */ }
+  document.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const next = window.CueZoom.nextZoom(zoomFactor, e.key);
+    if (next === null) return;
+    e.preventDefault();
+    if (next !== zoomFactor) applyZoom(next, true);
+    else showToast('Text ' + Math.round(zoomFactor * 100) + '%', 1000);
+  });
 
   // ---- global keys -------------------------------------------------------
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !scrim.classList.contains('hidden')) closeSettings();
-    if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); openSettings(); }
+    if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+      e.preventDefault();
+      if (scrim.classList.contains('hidden')) openSettings();
+    }
   });
 
-  // ---- click-through: only the UI blocks the mouse; empty gaps pass to your screen ----
-  let ignoring = null;
-  function setIgnore(v) { if (v !== ignoring) { ignoring = v; cue.setIgnoreMouse(v); } }
-  document.addEventListener('mousemove', (e) => {
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    const overUI = !!(el && el.closest && el.closest('#toolbar, #panel-wrap, #transcript-sidebar, #settings-scrim, #onboard-scrim, #consent-scrim'));
-    setIgnore(!overUI);
+  // ---- hover scrolling + reliable frameless window controls -------------
+  // Wheel the answer from anywhere over cue's controls; no focus/click first.
+  function canScroll(element, deltaY) {
+    if (!element || element.scrollHeight <= element.clientHeight + 1) return false;
+    if (deltaY < 0) return element.scrollTop > 0;
+    if (deltaY > 0) return element.scrollTop + element.clientHeight < element.scrollHeight - 1;
+    return false;
+  }
+
+  // Pixels for one wheel tick, whatever unit the device reports (pixels, lines, pages).
+  function wheelPixels(event, element) {
+    if (event.deltaMode === 1) return event.deltaY * 40;
+    if (event.deltaMode === 2) return event.deltaY * element.clientHeight;
+    return event.deltaY;
+  }
+
+  // Wherever the pointer is over cue, the wheel scrolls the chat. Only a modal
+  // (Settings) or a region that can genuinely scroll itself keeps its own wheel.
+  window.addEventListener('wheel', (event) => {
+    if (event.ctrlKey || !event.deltaY) return;
+    if (event.altKey && chatWheelActive) return; // the global Alt+wheel hook scrolls the chat
+    const target = event.target instanceof Element ? event.target : document.body;
+
+    const nativeScroller = target.closest('textarea, pre, #messages, .ts-list, .s-tab-pane');
+    if (nativeScroller && canScroll(nativeScroller, event.deltaY)) return;
+
+    const candidates = [];
+    if (!scrim.classList.contains('hidden')) {
+      candidates.push(document.querySelector('.s-tab-pane:not(.hidden)'));
+    } else {
+      // A short history list has nothing to scroll, so the chat takes the wheel instead.
+      if (target.closest('#transcript-sidebar')) candidates.push(document.getElementById('ts-list'));
+      if (!$('#panel').classList.contains('collapsed')) candidates.push(messages);
+    }
+
+    const destination = candidates.find((element) => canScroll(element, event.deltaY));
+    if (!destination) return;
+    // Instant, not the CSS smooth behaviour: chained smooth animations lag behind a fast wheel.
+    destination.scrollBy({ top: wheelPixels(event, destination), behavior: 'instant' });
+    event.preventDefault();
+  }, { passive: false, capture: true });
+
+  // Keyboard scrolling for the chat when no text field has focus.
+  document.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!['PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) return;
+    if (!scrim.classList.contains('hidden') || !$('#onboard-scrim').classList.contains('hidden') || !$('#consent-scrim').classList.contains('hidden')) return;
+    if ($('#panel').classList.contains('collapsed')) return;
+    const target = event.target instanceof Element ? event.target : document.body;
+    if (target.closest('input, textarea, select, [contenteditable]')) return;
+    const direction = event.key === 'PageUp' || event.key === 'Home' ? -1 : 1;
+    if (!canScroll(messages, direction)) return;
+    event.preventDefault();
+    if (event.key === 'Home') messages.scrollTo({ top: 0, behavior: 'smooth' });
+    else if (event.key === 'End') messages.scrollTo({ top: messages.scrollHeight, behavior: 'smooth' });
+    else messages.scrollBy({ top: direction * messages.clientHeight * 0.9, behavior: 'smooth' });
   });
-  setIgnore(true); // start fully click-through; hovering the panel re-enables it
+
+  // Frameless transparent windows have inconsistent native drag/resize hit
+  // areas. Pointer capture plus a narrow IPC command gives both controls a
+  // dependable interaction without exposing arbitrary window bounds.
+  function wireWindowGesture(element, action, edge = '') {
+    if (!element) return;
+    element.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      element.setPointerCapture(event.pointerId);
+      let pendingPoint = null;
+      let gestureFrame = 0;
+      const sendPoint = (phase, point) => cue.windowGesture({
+        phase,
+        action,
+        edge,
+        screenX: point.screenX,
+        screenY: point.screenY,
+      });
+      const flushMove = () => {
+        gestureFrame = 0;
+        if (!pendingPoint) return;
+        sendPoint('move', pendingPoint);
+        pendingPoint = null;
+      };
+      const onMove = (moveEvent) => {
+        pendingPoint = moveEvent;
+        if (!gestureFrame) gestureFrame = requestAnimationFrame(flushMove);
+      };
+      const finish = (finishEvent, phase) => {
+        if (gestureFrame) cancelAnimationFrame(gestureFrame);
+        gestureFrame = 0;
+        if (pendingPoint) sendPoint('move', pendingPoint);
+        pendingPoint = null;
+        sendPoint(phase, finishEvent);
+        element.removeEventListener('pointermove', onMove);
+        element.removeEventListener('pointerup', onUp);
+        element.removeEventListener('pointercancel', onCancel);
+        try { element.releasePointerCapture(event.pointerId); } catch (_) { /* already released */ }
+      };
+      const onUp = (upEvent) => finish(upEvent, 'end');
+      const onCancel = (cancelEvent) => finish(cancelEvent, 'cancel');
+      element.addEventListener('pointermove', onMove);
+      element.addEventListener('pointerup', onUp, { once: true });
+      element.addEventListener('pointercancel', onCancel, { once: true });
+      sendPoint('start', event);
+    });
+  }
+  wireWindowGesture($('#move-handle'), 'move');
+  wireWindowGesture($('#resize-grip'), 'resize', 'se');
 
   // ---- assistant access request ------------------------------------------
   // Shown here rather than as a native dialog because cue hides its dock icon:
-  // an OS panel from an accessory app never comes forward and cannot be
-  // clicked. Note the scrim is registered in the click-through selector above
-  // and in styles.css — without both, this window stays transparent to the
-  // mouse and the buttons do nothing.
+  // an OS panel from an accessory app never comes forward and cannot be clicked.
   const consentScrim = $('#consent-scrim');
   let pendingConsentId = null;
 
@@ -1625,9 +2389,6 @@
     $('#cs-body').textContent = request.detail;
     $('#cs-allow').textContent = request.allowLabel;
     consentScrim.classList.remove('hidden');
-    // Do not wait for a mousemove to turn the mouse back on: the pointer may
-    // already be still, and the sheet would be unclickable until it moved.
-    setIgnore(false);
     $('#cs-deny').focus();
   });
 
@@ -1683,7 +2444,7 @@
     {
       icon: '✨',
       title: 'You’re all set',
-      body: 'How to use cue:<ul><li>' + assistShortcut + ' — <strong>Assist</strong> with whatever\'s on screen or being said</li><li>' + solveShortcut + ' — solve a coding problem on screen</li><li>Click <strong>▢</strong> in the top bar to start listening to a meeting</li><li>Type a question and press <span class="kbd">↵</span></li></ul>Reopen this guide anytime by clicking the <strong>cue logo</strong>. Quit with ' + quitShortcut + '.'
+      body: 'How to use cue:<ul><li>Click <strong>Listen</strong> to transcribe you and the conversation</li><li><strong>What should I say?</strong> drafts your next spoken reply</li><li>' + assistShortcut + ' — <strong>Assist</strong> uses your screen and conversation for broader help</li><li>' + solveShortcut + ' — solve a coding problem on screen</li><li>Type a question and press <span class="kbd">↵</span></li></ul>Reopen this guide anytime by clicking the <strong>cue logo</strong>. Quit with ' + quitShortcut + '.'
     }
   ];
   let obIndex = 0;
@@ -1700,7 +2461,7 @@
     $('#ob-next').textContent = obIndex === OB_STEPS.length - 1 ? 'Done' : 'Next';
     $('#ob-skip').style.visibility = obIndex === OB_STEPS.length - 1 ? 'hidden' : 'visible';
   }
-  function showOnboard() { obIndex = 0; renderOnboard(); obScrim.classList.remove('hidden'); setIgnore(false); }
+  function showOnboard() { obIndex = 0; renderOnboard(); obScrim.classList.remove('hidden'); }
   async function finishOnboard() {
     obScrim.classList.add('hidden');
     if (settings && !settings.onboarded) { settings.onboarded = true; await cue.settingsSet({ onboarded: true }); }
@@ -1713,13 +2474,13 @@
   // ---- boot --------------------------------------------------------------
   (async function boot() {
     settings = await cue.settingsGet();
+    applyTextSize();
     const platformInfo = await cue.platformInfo();
 
-    // R4: shortcut hints
-    const sayHintEl = document.getElementById('say-shortcut-hint');
-    const assistHintEl = document.getElementById('assist-shortcut-hint');
-    if (sayHintEl) sayHintEl.textContent = isWindows ? 'Ctrl+Shift+↵' : '⌘⇧↵';
-    if (assistHintEl) assistHintEl.textContent = isWindows ? 'Ctrl+↵' : '⌘↵';
+    // R4: shortcut legend + hints, from the accelerators main actually registered
+    shortcutInfo = (platformInfo && platformInfo.shortcuts) || {};
+    chatWheelActive = !!(platformInfo && platformInfo.chatWheelActive);
+    renderShortcutBar();
 
     // R5: prep status
     updatePrepStatus();
@@ -1736,8 +2497,8 @@
       ob.body = 'cue needs microphone permission to hear you. Click the button below to open Windows microphone settings and allow cue.<br><br><strong>Screen capture works automatically on Windows 10</strong> — no additional permission needed.<ul><li><strong>Microphone</strong> — to hear you</li><li><strong>Screen recording</strong> — works automatically on Windows 10</li></ul>';
     }
 
-    smartBtn.classList.toggle('on', !!settings.smart);
-    showExample();
+    renderSmartPill();
+    setEmptyStateVisible(true);
     syncPlaceholder();
     updateHistoryBadge(); // FIX #3: Initialize badge on boot
     updateSendButtonState(); // Initialize send button state
@@ -1748,8 +2509,9 @@
     }
 
     const st = await cue.captureState();
+    captureActive = !!st.active;
     $('#live-dot').classList.toggle('off', !st.active);
-    $('#stop-btn').classList.toggle('active', st.active);
+    updateListeningControl(st.active);
     if (!settings.onboarded) showOnboard();
   })();
 })();

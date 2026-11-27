@@ -4,8 +4,12 @@ const { DEFAULTS, resolveShortcuts, findConflicts, isValid } = require('../src/s
 
 test('defaults cover the core actions', () => {
   assert.strictEqual(DEFAULTS.assist, 'CommandOrControl+Return');
+  assert.strictEqual(DEFAULTS.say, 'CommandOrControl+Shift+Return');
   assert.ok(DEFAULTS.leetcode);
   assert.ok(DEFAULTS.quit);
+  assert.strictEqual(DEFAULTS.smart, 'CommandOrControl+Shift+M');
+  assert.strictEqual(DEFAULTS.scrollUp, 'CommandOrControl+Shift+Up');
+  assert.strictEqual(DEFAULTS.scrollDown, 'CommandOrControl+Shift+Down');
 });
 
 test('resolveShortcuts merges overrides', () => {
@@ -31,4 +35,14 @@ test('isValid accepts good accelerators and rejects junk', () => {
   assert.strictEqual(isValid(''), false);
   assert.strictEqual(isValid('++'), false);
   assert.strictEqual(isValid(null), false);
+});
+
+test('formatAccelerator renders platform key labels', () => {
+  const { formatAccelerator } = require('../renderer/shortcut-format');
+  assert.deepStrictEqual(formatAccelerator('CommandOrControl+Shift+Return', false), ['Ctrl', 'Shift', '↵']);
+  assert.deepStrictEqual(formatAccelerator('CommandOrControl+Shift+Return', true), ['⌘', '⇧', '↵']);
+  assert.deepStrictEqual(formatAccelerator('CommandOrControl+Shift+/', false), ['Ctrl', 'Shift', '/']);
+  assert.deepStrictEqual(formatAccelerator('CommandOrControl+h', true), ['⌘', 'H']);
+  assert.deepStrictEqual(formatAccelerator('', false), []);
+  assert.deepStrictEqual(formatAccelerator(null, false), []);
 });

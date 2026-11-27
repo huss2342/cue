@@ -3,9 +3,13 @@
 
 const DEFAULTS = {
   assist: 'CommandOrControl+Return',
+  say: 'CommandOrControl+Shift+Return',
   leetcode: 'CommandOrControl+H',
+  smart: 'CommandOrControl+Shift+M',
+  scrollUp: 'CommandOrControl+Shift+Up',
+  scrollDown: 'CommandOrControl+Shift+Down',
   quit: 'CommandOrControl+Shift+X',
-  hide: 'Shift+Q', // Windows-only convenience (no Cmd key)
+  hide: 'CommandOrControl+Shift+/',
   listening: 'CommandOrControl+Shift+L',
   passthrough: 'CommandOrControl+Shift+I',
   screen: 'CommandOrControl+Shift+S'

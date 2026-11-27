@@ -26,7 +26,18 @@ Module._load = function loadWithOpenAIStub(request, parent, isMain) {
   return originalModuleLoad.call(this, request, parent, isMain);
 };
 
-const { createLLM, formatProviderErrorMessage, isQuotaError, CURRENT_GEMINI_DEFAULT } = require('../src/llm');
+const {
+  createLLM,
+  formatProviderErrorMessage,
+  isQuotaError,
+  normalizeAzureBaseURL,
+  normalizeOllamaBaseURL,
+  CURRENT_GEMINI_DEFAULT,
+  GEMINI_DEFAULT_MODELS,
+  resolveModel,
+  RESPONSE_DETAIL_TOKENS,
+  resolveResponseDetail
+} = require('../src/llm');
 
 test.after(() => {
   Module._load = originalModuleLoad;
@@ -68,6 +79,88 @@ test('routes the Custom provider through the configured OpenAI-compatible endpoi
   assert.equal(capturedCompletionRequest.model, 'openclaw/default');
   assert.equal(response, 'ok');
   assert.deepEqual(receivedTokens, ['ok']);
+});
+
+test('response detail defaults to balanced and uses the larger balanced budget', async () => {
+  const llm = createLLM(createCustomSettings());
+  await llm.stream({ system: '', turns: [], onToken: () => {} });
+
+  assert.equal(llm.responseDetail, 'balanced');
+  assert.equal(llm.maxTokens, 2400);
+  assert.equal(capturedCompletionRequest.max_tokens, 2400);
+});
+
+test('response detail maps concise, balanced, and detailed to provider token budgets', async () => {
+  assert.deepEqual(RESPONSE_DETAIL_TOKENS, { concise: 1200, balanced: 2400, detailed: 4000 });
+
+  for (const [responseDetail, expectedTokens] of Object.entries(RESPONSE_DETAIL_TOKENS)) {
+    const llm = createLLM(createCustomSettings({ responseDetail }));
+    await llm.stream({ system: '', turns: [], onToken: () => {} });
+    assert.equal(llm.responseDetail, responseDetail);
+    assert.equal(llm.maxTokens, expectedTokens);
+    assert.equal(capturedCompletionRequest.max_tokens, expectedTokens);
+  }
+});
+
+test('unknown response detail values safely fall back to balanced', () => {
+  assert.equal(resolveResponseDetail('verbose'), 'balanced');
+  assert.equal(resolveResponseDetail(undefined), 'balanced');
+  assert.equal(createLLM(createCustomSettings({ responseDetail: 'verbose' })).maxTokens, 2400);
+});
+
+test('Ollama receives the response budget as num_predict', async (context) => {
+  const originalFetch = global.fetch;
+  let requestBody = null;
+  context.after(() => { global.fetch = originalFetch; });
+  global.fetch = async (_url, init) => {
+    requestBody = JSON.parse(init.body);
+    return {
+      ok: true,
+      body: (async function* () {
+        yield Buffer.from('{"message":{"content":"ok"},"done":true}\n');
+      })()
+    };
+  };
+
+  const llm = createLLM({
+    provider: 'ollama',
+    smart: false,
+    responseDetail: 'detailed',
+    apiKeys: { ollama: 'http://localhost:11434' },
+    models: { ollama: { fast: 'llama3.2', smart: 'llama3.3' } }
+  });
+  await llm.stream({ system: '', turns: [{ role: 'user', text: 'hello' }], onToken: () => {} });
+
+  assert.equal(requestBody.options.num_predict, 4000);
+});
+
+test('Ollama refuses remote HTTP before sending private context', async (context) => {
+  const originalFetch = global.fetch;
+  let fetchCalls = 0;
+  context.after(() => { global.fetch = originalFetch; });
+  global.fetch = async () => { fetchCalls += 1; throw new Error('must not be called'); };
+
+  const llm = createLLM({
+    provider: 'ollama',
+    smart: false,
+    apiKeys: { ollama: 'http://192.168.1.40:11434' },
+    models: { ollama: { fast: 'llama3.2', smart: 'llama3.3' } },
+  });
+
+  assert.equal(llm.ready, false);
+  assert.match(llm.configurationError, /Remote Ollama URLs must use HTTPS/);
+  await assert.rejects(
+    () => llm.stream({ system: 'private resume text', turns: [{ role: 'user', text: 'private transcript' }], onToken: () => {} }),
+    /Remote Ollama URLs must use HTTPS/,
+  );
+  assert.equal(fetchCalls, 0);
+});
+
+test('Ollama permits loopback HTTP and remote HTTPS but rejects credential-bearing URLs', () => {
+  assert.equal(normalizeOllamaBaseURL('http://127.0.0.1:11434///'), 'http://127.0.0.1:11434');
+  assert.equal(normalizeOllamaBaseURL('https://ollama.example.com/'), 'https://ollama.example.com');
+  assert.throws(() => normalizeOllamaBaseURL('https://user:secret@ollama.example.com'), /embedded credentials/);
+  assert.throws(() => normalizeOllamaBaseURL('https://ollama.example.com?token=secret'), /query string/);
 });
 
 test('allows an unauthenticated local Custom endpoint', async () => {
@@ -247,32 +340,40 @@ function geminiSettings(overrides) {
   }, overrides || {});
 }
 
-test('createLLM: falls back to CURRENT_GEMINI_DEFAULT when no model is configured', () => {
-  const llm = createLLM(geminiSettings({ models: {} }));
-  assert.equal(llm.model, CURRENT_GEMINI_DEFAULT);
-  assert.equal(llm.ready, true);
+test('createLLM: falls back to the per-tier Gemini default when no model is configured', () => {
+  const fast = createLLM(geminiSettings({ models: {} }));
+  assert.equal(fast.model, GEMINI_DEFAULT_MODELS.fast);
+  assert.equal(fast.ready, true);
+  const smart = createLLM(geminiSettings({ models: {}, smart: true }));
+  assert.equal(smart.model, GEMINI_DEFAULT_MODELS.smart);
 });
 
-test('createLLM: a fresh install (store.js DEFAULTS shape) resolves to the current default', () => {
-  const llm = createLLM(geminiSettings({
-    models: { gemini: { fast: 'gemini-2.5-flash', smart: 'gemini-2.5-flash' } }
-  }));
-  assert.equal(llm.model, CURRENT_GEMINI_DEFAULT);
+test('createLLM: a fresh install (store.js DEFAULTS shape) resolves Fast and Smart separately', () => {
+  const models = { gemini: { fast: GEMINI_DEFAULT_MODELS.fast, smart: GEMINI_DEFAULT_MODELS.smart } };
+  assert.equal(createLLM(geminiSettings({ models })).model, GEMINI_DEFAULT_MODELS.fast);
+  assert.equal(createLLM(geminiSettings({ models, smart: true })).model, GEMINI_DEFAULT_MODELS.smart);
 });
 
 test('createLLM: self-heals a settings file saved with the retired gemini-2.0-flash default', () => {
   const llm = createLLM(geminiSettings({
     models: { gemini: { fast: 'gemini-2.0-flash', smart: 'gemini-2.0-flash' } }
   }));
-  assert.equal(llm.model, CURRENT_GEMINI_DEFAULT);
+  assert.equal(llm.model, GEMINI_DEFAULT_MODELS.fast);
 });
 
-test('createLLM: self-heals a legacy gemini-1.5-* model saved before the 2.0-flash migration existed', () => {
+test('createLLM: self-heals a legacy gemini-1.5-* model into the matching tier default', () => {
   const llm = createLLM(geminiSettings({
     models: { gemini: { fast: 'gemini-1.5-flash', smart: 'gemini-1.5-pro' } },
     smart: true
   }));
-  assert.equal(llm.model, CURRENT_GEMINI_DEFAULT);
+  assert.equal(llm.model, GEMINI_DEFAULT_MODELS.smart);
+});
+
+test('resolveModel matches createLLM for the active tier', () => {
+  const settings = geminiSettings({ models: { gemini: { fast: 'a-fast', smart: 'a-smart' } } });
+  assert.equal(resolveModel(settings), 'a-fast');
+  assert.equal(resolveModel({ ...settings, smart: true }), 'a-smart');
+  assert.equal(resolveModel({ provider: 'openai', smart: false, models: {} }), 'gpt-4o-mini');
 });
 
 test('createLLM: leaves a user-chosen current Gemini model alone', () => {
@@ -280,4 +381,26 @@ test('createLLM: leaves a user-chosen current Gemini model alone', () => {
     models: { gemini: { fast: 'gemini-3.5-flash', smart: 'gemini-3.5-flash' } }
   }));
   assert.equal(llm.model, 'gemini-3.5-flash');
+});
+
+test('normalizeAzureBaseURL requires a credential-safe HTTPS endpoint', () => {
+  assert.equal(
+    normalizeAzureBaseURL('https://example-resource.cognitiveservices.azure.com/'),
+    'https://example-resource.cognitiveservices.azure.com/openai/v1'
+  );
+  assert.throws(() => normalizeAzureBaseURL('http://example-resource.openai.azure.com'), /must use HTTPS/);
+  assert.throws(() => normalizeAzureBaseURL('https://user:secret@example.com'), /must not contain credentials/);
+  assert.throws(() => normalizeAzureBaseURL('https://example.com/path?api-key=secret'), /query string/);
+});
+
+test('createLLM refuses an insecure Azure endpoint before sending a credential', () => {
+  const llm = createLLM({
+    provider: 'azure',
+    smart: false,
+    azureEndpoint: 'http://example-resource.openai.azure.com',
+    apiKeys: { azure: 'secret' },
+    models: { azure: { fast: 'gpt-4o-mini', smart: 'gpt-4o' } },
+  });
+  assert.equal(llm.ready, false);
+  assert.match(llm.configurationError, /must use HTTPS/);
 });

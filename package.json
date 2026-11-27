@@ -1,6 +1,6 @@
 {
   "name": "cue",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Open-source cross-platform invisible AI overlay — three separate inputs (screen, mic, system audio) into an LLM. A Cluely-style copilot for meetings and coding problems.",
   "license": "GPL-3.0-or-later",
   "author": "cue",
@@ -8,7 +8,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
-    "postinstall": "node scripts/rename-electron.js",
+    "icons": "node scripts/generate-app-icons.js",
     "prepare:whisper": "node scripts/prepare-whisper-runtime.js",
     "verify:whisper-runtime": "node scripts/verify-whisper-runtime.js",
     "pack": "electron-builder --dir",
@@ -17,7 +17,8 @@
     "dist:win": "electron-builder --win",
     "pack:win": "electron-builder --win --dir",
     "dist:linux": "electron-builder --linux AppImage --x64",
-    "dist:linux:arm64": "electron-builder --linux AppImage --arm64"
+    "dist:linux:arm64": "electron-builder --linux AppImage --arm64",
+    "pack:debug": "electron-builder --win dir --x64 -c.asar=false -c.compression=store -c.npmRebuild=false -c.directories.output=dist/debug"
   },
   "keywords": [
     "electron",
@@ -28,10 +29,9 @@
     "cross-platform"
   ],
   "devDependencies": {
-    "electron": "33.2.1",
+    "electron": "44.4.3",
     "electron-builder": "^26.15.3",
     "extract-zip": "^2.0.1",
-    "resedit": "^3.0.2",
     "tar": "^7.5.22"
   },
   "engines": {
@@ -44,6 +44,7 @@
     "mammoth": "^1.8.0",
     "openai": "^4.73.0",
     "pdf-parse": "^1.1.1",
+    "uiohook-napi": "^1.5.5",
     "ws": "^8.18.0"
   }
 }

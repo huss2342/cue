@@ -1,37 +1,61 @@
 const { app, BrowserWindow, ipcMain, globalShortcut, screen, session, desktopCapturer, shell, dialog, systemPreferences } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const os = require('os');
 const store = require('./src/store');
 const { captureScreenshot } = require('./src/screen');
 const { createSTT } = require('./src/stt');
 const { parseDocumentFile } = require('./src/resume');
-const { createLLM } = require('./src/llm');
+const { createLLM, resolveModel } = require('./src/llm');
+const { startChatWheel } = require('./src/chat-wheel');
+
+const EXPANDED_MIN_WIDTH = 620;
+const EXPANDED_MIN_HEIGHT = 480;
 const { MODES } = require('./src/prompts');
 const { rms16 } = require('./src/wav');
 const { createStreamingSTT } = require('./src/stt-streaming');
 const { AdaptiveVAD, AudioRingBuffer } = require('./src/vad');
 const { buildInterviewContext, detectCategory } = require('./src/interview-context');
 const { startAppLink, stopAppLink, recordEvent, appLinkConsentState, revokeAppLinkCaller } = require('./src/applink');
+const { DEFAULTS: DEFAULT_SHORTCUTS, resolveShortcuts, findConflicts, isValid: isValidShortcut } = require('./src/shortcuts');
+const { toRendererSettings, sanitizeRendererSettingsPatch } = require('./src/settings-view');
+const { providerErrorDiagnostic, safeErrorMessage } = require('./src/error-safety');
+const { calculateWindowGestureBounds } = require('./src/window-gesture');
 
-// macOS system-audio loopback (the "them" channel via getDisplayMedia) does not
-// start on Electron 31–38 unless these Chromium features are enabled; without
-// them getDisplayMedia rejects with "Error starting capture" and meeting audio
-// silently never works. Electron 39+ wires this up itself, where this is a
-// harmless no-op. Must run before app is ready.
-if (process.platform === 'darwin') {
-  app.commandLine.appendSwitch('enable-features', 'MacLoopbackAudioForScreenShare,MacSckSystemAudioLoopbackOverride');
-}
+const MAIN_RENDERER_PATH = path.join(__dirname, 'renderer', 'index.html');
+const PERMISSIONS_RENDERER_PATH = path.join(__dirname, 'renderer', 'permissions.html');
+const MAIN_RENDERER_URL = pathToFileURL(MAIN_RENDERER_PATH).href;
+const PERMISSIONS_RENDERER_URL = pathToFileURL(PERMISSIONS_RENDERER_PATH).href;
+
 const { WhisperModelManager } = require('./src/whisper-model-manager');
 const { requireWhisperModel } = require('./src/whisper-model-catalog');
 const { locateWhisperRuntime } = require('./src/whisper-runtime');
 const { LocalWhisperTranscriber } = require('./src/local-whisper-transcriber');
 
 let win = null;
+let isQuitting = false;
+let rendererReadyToClose = false;
+let rendererClosePending = false;
+let rendererCloseTimer = null;
+let permissionsTransitioning = false;
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!hasSingleInstanceLock) app.quit();
+
+app.on('second-instance', () => {
+  const target = win && !win.isDestroyed() ? win : permWin;
+  if (!target || target.isDestroyed()) return;
+  if (!target.isVisible()) target.show();
+  target.moveTop();
+  target.focus();
+});
 // Which global shortcuts cue actually holds. `globalShortcut.register` returns
 // false when another application already owns the combination, and nothing used
 // to look at that — so the only symptom was a key that did nothing. Iris reads
 // this and can say which key is taken instead of guessing from a screenshot.
-const shortcutState = { assist: false, say: false, leetcode: false, quit: false };
+const shortcutState = { assist: false, say: false, leetcode: false, smart: false, scrollUp: false, scrollDown: false, hide: false, quit: false };
+let activeShortcuts = {}; // accelerator actually in use per action, for the UI legend
+let chatWheel = { active: false, stop() {} }; // Alt + wheel anywhere scrolls the chat
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
 
@@ -47,6 +71,10 @@ const WIN_BUILD = getWindowsBuild();
 const WIN_SUPPORTS_CONTENT_PROTECTION = !isWindows || WIN_BUILD >= 19041;
 
 let permWin = null;
+let activeWindowGesture = null;
+let expandedWindowBounds = null;
+let windowCollapsed = false;
+let persistWindowBoundsNow = () => {};
 
 // -------- capture / transcript state --------
 const state = { capturing: false, busy: false, transcribing: { you: false, them: false } };
@@ -96,6 +124,64 @@ function pushTranscript(turn) {
 }
 
 function send(channel, data) { if (win && !win.isDestroyed()) win.webContents.send(channel, data); }
+
+function isTrustedMainSender(event) {
+  if (!event || !event.sender || event.sender.isDestroyed()) return false;
+  if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return false;
+  if (win && !win.isDestroyed() && event.sender === win.webContents) {
+    return event.senderFrame.url === MAIN_RENDERER_URL;
+  }
+  return false;
+}
+
+function isTrustedPermissionsSender(event) {
+  if (!event || !event.sender || event.sender.isDestroyed()) return false;
+  if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return false;
+  if (permWin && !permWin.isDestroyed() && event.sender === permWin.webContents) {
+    return event.senderFrame.url === PERMISSIONS_RENDERER_URL;
+  }
+  return false;
+}
+
+function isTrustedSender(event) {
+  return isTrustedMainSender(event) || isTrustedPermissionsSender(event);
+}
+
+function requestQuit() {
+  if (isQuitting) return;
+  isQuitting = true;
+  app.quit();
+}
+
+function prepareRendererQuit() {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+    rendererReadyToClose = true;
+    isQuitting = false;
+    requestQuit();
+    return;
+  }
+  if (rendererReadyToClose || rendererClosePending) return;
+  rendererClosePending = true;
+  send('app:prepare-quit', {});
+  // If the renderer is unresponsive, closing must still work. Normal save
+  // failures explicitly cancel this timer through app:quit-cancelled.
+  rendererCloseTimer = setTimeout(() => {
+    rendererReadyToClose = true;
+    rendererClosePending = false;
+    isQuitting = false;
+    requestQuit();
+  }, 5000);
+}
+
+function handleStartupFailure(error) {
+  const message = error && error.message ? error.message : String(error);
+  console.error('[cue] startup failed:', message);
+  dialog.showErrorBox(
+    'cue could not start safely',
+    `${message}\n\nYour existing settings files were left in place. Restart cue after unlocking your OS credential store, or restore cue-data.json from cue-data.json.bak.`
+  );
+  requestQuit();
+}
 
 function getWhisperRuntime() {
   return locateWhisperRuntime({
@@ -181,19 +267,29 @@ async function getWhisperOverview() {
 
 // -------- window --------
 function createWindow() {
-  const { workArea } = screen.getPrimaryDisplay();
-  const W = 700, H = 600;
-
+  rendererReadyToClose = false;
+  rendererClosePending = false;
+  clearTimeout(rendererCloseTimer);
+  rendererCloseTimer = null;
+  activeWindowGesture = null;
+  expandedWindowBounds = null;
+  windowCollapsed = false;
   const savedSettings = store.getSettings();
-  let startX = Math.round(workArea.x + (workArea.width - W) / 2);
-  let startY = workArea.y + 6;
-
-  if (savedSettings.windowX !== null && savedSettings.windowY !== null) {
-    const clampedX = Math.max(workArea.x - W + 100, Math.min(savedSettings.windowX, workArea.x + workArea.width - 100));
-    const clampedY = Math.max(workArea.y, Math.min(savedSettings.windowY, workArea.y + workArea.height - 40));
-    startX = clampedX;
-    startY = clampedY;
-  }
+  const primary = screen.getPrimaryDisplay();
+  const hasSavedPosition = Number.isFinite(savedSettings.windowX) && Number.isFinite(savedSettings.windowY);
+  const display = hasSavedPosition
+    ? screen.getDisplayNearestPoint({ x: savedSettings.windowX, y: savedSettings.windowY })
+    : primary;
+  const { workArea } = display;
+  const savedWidth = Number.isFinite(savedSettings.windowWidth) ? savedSettings.windowWidth : 720;
+  const savedHeight = Number.isFinite(savedSettings.windowHeight) ? savedSettings.windowHeight : 680;
+  const W = Math.max(620, Math.min(workArea.width, savedWidth));
+  const H = Math.max(480, Math.min(workArea.height, savedHeight));
+  const visibleEdge = 120;
+  let startX = hasSavedPosition ? savedSettings.windowX : Math.round(workArea.x + (workArea.width - W) / 2);
+  let startY = hasSavedPosition ? savedSettings.windowY : workArea.y + 6;
+  startX = Math.max(workArea.x - W + visibleEdge, Math.min(startX, workArea.x + workArea.width - visibleEdge));
+  startY = Math.max(workArea.y, Math.min(startY, workArea.y + workArea.height - 48));
 
   const winOptions = {
     width: W,
@@ -202,16 +298,24 @@ function createWindow() {
     y: startY,
     frame: false,
     transparent: true,
+    backgroundColor: '#00000000',
     hasShadow: false,
-    resizable: true,
+    // Native resizing shows OS resize cursors on the window edges, visible on screen
+    // share. Resizing goes through the in-app corner grip (window:gesture) instead.
+    resizable: false,
+    minWidth: EXPANDED_MIN_WIDTH,
+    minHeight: EXPANDED_MIN_HEIGHT,
     skipTaskbar: true,
     alwaysOnTop: true,
     fullscreenable: false,
+    acceptFirstMouse: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false
     }
   };
 
@@ -223,6 +327,7 @@ function createWindow() {
   }
 
   win = new BrowserWindow(winOptions);
+  win.setMenuBarVisibility(false);
 
   // Fix 2: Only call setContentProtection if the OS supports it.
   // On Windows, WDA_EXCLUDEFROMCAPTURE requires build 19041+ (Windows 10 May 2020 Update).
@@ -241,24 +346,52 @@ function createWindow() {
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   if (isMac && typeof win.setHiddenInMissionControl === 'function') win.setHiddenInMissionControl(true);
 
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.loadFile(MAIN_RENDERER_PATH);
 
-  let moveSaveTimer = null;
-  win.on('moved', () => {
-    clearTimeout(moveSaveTimer);
-    moveSaveTimer = setTimeout(() => {
-      if (win && !win.isDestroyed()) {
-        const [x, y] = win.getPosition();
-        store.setSettings({ windowX: x, windowY: y });
-      }
-    }, 500);
+  let boundsSaveTimer = null;
+  const persistWindowBounds = () => {
+    if (!win || win.isDestroyed()) return;
+    const liveBounds = win.getBounds();
+    const savedBounds = windowCollapsed && expandedWindowBounds
+      ? { ...expandedWindowBounds, x: liveBounds.x, y: liveBounds.y }
+      : liveBounds;
+    try {
+      store.setSettings({
+        windowX: savedBounds.x,
+        windowY: savedBounds.y,
+        windowWidth: savedBounds.width,
+        windowHeight: savedBounds.height,
+      });
+    } catch (error) {
+      recordEvent({ level: 'error', event: 'settings_save_failed', msg: error.message, frame: 'persistWindowBounds' });
+      send('status', { message: 'cue could not save its window position. Your existing settings were left untouched.' });
+    }
+  };
+  persistWindowBoundsNow = persistWindowBounds;
+  const saveWindowBounds = () => {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = setTimeout(persistWindowBounds, 250);
+  };
+  win.on('move', saveWindowBounds);
+  win.on('moved', saveWindowBounds);
+  win.on('resize', saveWindowBounds);
+  win.on('close', (event) => {
+    clearTimeout(boundsSaveTimer);
+    persistWindowBounds();
+    if (rendererReadyToClose || win.webContents.isDestroyed()) return;
+    event.preventDefault();
+    prepareRendererQuit();
   });
 
-  win.setTitle('Microsoft Edge Update'); // set before load
+  win.setTitle('cue');
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url !== MAIN_RENDERER_URL) event.preventDefault();
+  });
 
   win.webContents.on('did-finish-load', () => {
     win.showInactive();
-    win.setTitle('Microsoft Edge Update');
+    win.setTitle('cue');
     // Warn about missing content protection on old Windows builds
     if (isWindows && shouldProtect && !WIN_SUPPORTS_CONTENT_PROTECTION) {
       send('status', {
@@ -269,6 +402,16 @@ function createWindow() {
   win.webContents.on('render-process-gone', (_e, d) => {
     console.log('[cue] renderer gone', JSON.stringify(d));
     recordEvent({ level: 'fatal', event: 'renderer_gone', code: d && d.reason, msg: 'renderer process ended: ' + JSON.stringify(d), frame: 'BrowserWindow' });
+  });
+  win.on('closed', () => {
+    clearTimeout(rendererCloseTimer);
+    rendererCloseTimer = null;
+    rendererClosePending = false;
+    activeWindowGesture = null;
+    expandedWindowBounds = null;
+    windowCollapsed = false;
+    persistWindowBoundsNow = () => {};
+    win = null;
   });
 }
 
@@ -301,24 +444,31 @@ async function flushChannel(channel) {
       send('transcript', turn);
     }
   } catch (e) {
-    console.log('[stt] error', e && e.message);
-    recordEvent({ level: 'error', event: 'stt_failed', msg: e && e.message ? e.message : String(e), frame: 'flushChannel', context: { channel } });
+    const currentSettings = store.getSettings();
+    const message = safeErrorMessage(e, { secrets: Object.values(currentSettings.apiKeys || {}) });
+    const diagnostic = providerErrorDiagnostic(e);
+    console.log('[stt] error', message);
+    recordEvent({ level: 'error', event: 'stt_failed', code: diagnostic.code, msg: diagnostic.message, frame: 'flushChannel', context: { channel } });
   } finally {
     state.transcribing[channel] = false;
   }
 }
 
 function handleSttError(err, settings) {
-  console.log('[stt] error', err.provider, err.status, err.code, err.message);
+  const secrets = Object.values(settings.apiKeys || {});
+  const safeMessage = safeErrorMessage(err, { secrets, fallback: 'The transcription provider returned an error.' });
+  const diagnostic = providerErrorDiagnostic(err);
+  const diagnosticStatus = Number(err && err.status);
+  console.log('[stt] error', err.provider, err.status, err.code, safeMessage);
   // Recorded before the early return, because the second and hundredth
   // occurrence still tell you the state cue is stuck in.
   recordEvent({
     level: 'error',
     event: 'stt_rejected',
-    code: err.code || (err.status ? 'http_' + err.status : null),
-    msg: err.message,
+    code: diagnostic.code,
+    msg: diagnostic.message,
     frame: 'handleSttError',
-    context: { provider: err.provider, status: err.status || null, alreadyDisabled: sttDisabled },
+    context: { provider: err.provider, status: Number.isFinite(diagnosticStatus) ? diagnosticStatus : null, alreadyDisabled: sttDisabled },
   });
   if (sttDisabled) return;
   const isQuota = err.status === 429 || err.code === 'RESOURCE_EXHAUSTED' || (err.message && err.message.includes('Quota exceeded'));
@@ -327,7 +477,7 @@ function handleSttError(err, settings) {
   if (noAccess) {
     send('status', { message: `Transcription off: your ${err.provider} key was rejected or hit a quota limit. Update your key in Settings to resume.` });
   } else {
-    send('status', { message: 'Transcription error (' + err.provider + '): ' + err.message });
+    send('status', { message: 'Transcription error (' + err.provider + '): ' + safeMessage });
   }
 }
 
@@ -354,15 +504,16 @@ function initStreamingSTT() {
         send('stt:interim', { channel: ch, text });
       },
       onError: (err) => {
-        console.log('[streaming-stt] error', err.provider, err.message);
+        const safeMessage = safeErrorMessage(err, { secrets: Object.values(settings.apiKeys || {}) });
+        console.log('[streaming-stt] error', err.provider, safeMessage);
         const batchFallbackAvailable = createSTT(settings).available;
         stopStreamingSTT(); // close WebSockets and clear keep-alive intervals
         if (batchFallbackAvailable) {
-          send('status', { message: `Streaming transcription (${err.provider}) error: ${err.message}. Falling back to batch mode.` });
+          send('status', { message: `Streaming transcription (${err.provider}) error: ${safeMessage}. Falling back to batch mode.` });
           startFlushLoop();
         } else if (!sttDisabled) {
           sttDisabled = true;
-          send('status', { message: `Transcription stopped (${err.provider}): ${err.message}. The selected provider has no batch fallback.` });
+          send('status', { message: `Transcription stopped (${err.provider}): ${safeMessage}. The selected provider has no batch fallback.` });
         }
         streamingMode = false;
       },
@@ -484,20 +635,41 @@ async function setCapturing(active) {
 }
 
 // -------- feature runner --------
+const CANCELLED_MESSAGE = 'Stopped by user.';
+let cancelActiveRun = null;
 async function runFeature(mode, userText) {
   if (state.busy) return;
   const def = MODES[mode];
   if (!def) return;
+  const safeUserText = typeof userText === 'string' ? userText.slice(0, 50_000) : '';
+  if (mode === 'say' && !safeUserText && !transcript.some((turn) => turn.channel === 'them' && turn.text)) {
+    send('status', { message: 'Start listening or paste the interviewer’s question first, then choose “What should I say?”' });
+    send('llm:done', {});
+    return;
+  }
   state.busy = true;
   let streamSettled = false; // drop stray tokens from a stream we've already abandoned
+  // User-initiated stop. Providers expose no abort signal, so cancelling frees the UI and drops
+  // any further tokens; the provider request is simply left to finish unobserved.
+  let cancelled = false;
+  let rejectCancel = () => {};
+  const cancelPromise = new Promise((_res, reject) => { rejectCancel = reject; });
+  cancelPromise.catch(() => {}); // never an unhandled rejection if cancel lands outside the race
+  cancelActiveRun = () => { cancelled = true; rejectCancel(new Error(CANCELLED_MESSAGE)); };
   try {
     const settings = store.getSettings();
     const llm = createLLM(settings);
     const userBubble = def.userBubble !== null
       ? def.userBubble
-      : (mode === 'ask' ? userText : mode === 'answerThis' ? `"${(userText || '').slice(0, 60)}${userText && userText.length > 60 ? '…' : ''}"` : null);
-    const category = mode !== 'leetcode' ? detectCategory(transcript) : null;
-    send('llm:start', { userBubble, small: !!def.small, category });
+      : (mode === 'ask' ? safeUserText
+        : mode === 'answerThis' ? `"${safeUserText.slice(0, 60)}${safeUserText.length > 60 ? '…' : ''}"`
+          : mode === 'assist' && safeUserText ? safeUserText.slice(0, 120) + (safeUserText.length > 120 ? '…' : '')
+            : null);
+    const categoryTranscript = safeUserText && mode === 'answerThis'
+      ? [...transcript, { channel: 'them', text: safeUserText, ts: Date.now() }]
+      : transcript;
+    const category = mode !== 'leetcode' ? detectCategory(categoryTranscript) : null;
+    send('llm:start', { userBubble, small: !!def.small, category, mode });
 
     if (!llm.ready) {
       const message = llm.configurationError || ('Complete the ' + settings.provider + ' provider settings. Model: ' + (llm.model || 'unset') + '.');
@@ -508,7 +680,7 @@ async function runFeature(mode, userText) {
     let imageDataUrl = null;
     if (def.needsScreen) {
       try {
-        imageDataUrl = await captureScreenshot();
+        imageDataUrl = await captureScreenshot(win && !win.isDestroyed() ? win.getBounds() : null);
         if (!imageDataUrl) throw new Error('No screen source was available.');
       }
       catch (e) {
@@ -525,7 +697,7 @@ async function runFeature(mode, userText) {
     const settingsForPrompt = store.getSettings();
     const contextBlock = buildInterviewContext(settingsForPrompt, mode, transcript);
     const system = def.buildSystem ? def.buildSystem(contextBlock, settingsForPrompt.aiRules || '') : (def.system || '');
-    const built = def.build({ transcript, userText: userText || '' });
+    const built = def.build({ transcript, userText: safeUserText });
 
     // Watchdog: a provider that stalls mid-stream would otherwise hang the await forever,
     // leaving state.busy = true and wedging every later question until an app restart.
@@ -538,6 +710,7 @@ async function runFeature(mode, userText) {
       };
       rearm();
     });
+    if (cancelled) throw new Error(CANCELLED_MESSAGE);
     try {
       await Promise.race([
         llm.stream({
@@ -546,7 +719,8 @@ async function runFeature(mode, userText) {
           imageDataUrl,
           onToken: (t) => { if (streamSettled) return; rearm(); send('llm:token', { text: t }); }
         }),
-        stalled
+        stalled,
+        cancelPromise
       ]);
     } finally {
       streamSettled = true;
@@ -554,18 +728,43 @@ async function runFeature(mode, userText) {
     }
     send('llm:done', {});
   } catch (e) {
-    recordEvent({ level: 'error', event: 'llm_failed', msg: e && e.message ? e.message : String(e), frame: 'runFeature', context: { mode, provider: store.getSettings().provider } });
-    send('llm:error', { message: e && e.message ? e.message : String(e) });
+    if (cancelled) {
+      // Keep whatever already streamed; the renderer finalizes it as a normal answer.
+      send('llm:done', { cancelled: true });
+      return;
+    }
+    const currentSettings = store.getSettings();
+    const message = safeErrorMessage(e, { secrets: Object.values(currentSettings.apiKeys || {}) });
+    const diagnostic = providerErrorDiagnostic(e);
+    recordEvent({ level: 'error', event: 'llm_failed', code: diagnostic.code, msg: diagnostic.message, frame: 'runFeature', context: { mode, provider: currentSettings.provider } });
+    send('llm:error', { message });
   } finally {
     streamSettled = true;
+    cancelActiveRun = null;
     state.busy = false;
   }
 }
 
 // -------- IPC --------
-ipcMain.handle('settings:get', () => store.getSettings());
-ipcMain.handle('settings:set', (_e, patch) => { sttDisabled = false; return store.setSettings(patch); });
-ipcMain.handle('capture:toggle', () => {
+function requireMainSender(event) {
+  if (!isTrustedMainSender(event)) throw new Error('Unauthorized IPC sender.');
+}
+
+function requirePermissionsSender(event) {
+  if (!isTrustedPermissionsSender(event)) throw new Error('Unauthorized IPC sender.');
+}
+
+ipcMain.handle('settings:get', (event) => {
+  requireMainSender(event);
+  return toRendererSettings(store.getSettings());
+});
+ipcMain.handle('settings:set', (event, patch) => {
+  requireMainSender(event);
+  sttDisabled = false;
+  return toRendererSettings(store.setSettings(sanitizeRendererSettingsPatch(patch)));
+});
+ipcMain.handle('capture:toggle', (event) => {
+  requireMainSender(event);
   const targetState = !desiredCaptureState;
   desiredCaptureState = targetState;
   if (!targetState && !state.capturing && localWhisperTranscriber) {
@@ -576,19 +775,28 @@ ipcMain.handle('capture:toggle', () => {
     .then(() => setCapturing(targetState));
   return captureTransition;
 });
-ipcMain.handle('capture:state', () => ({ active: state.capturing }));
-ipcMain.handle('whisper:models', () => getWhisperOverview());
-ipcMain.handle('whisper:model-download', async (_event, modelId) => {
+ipcMain.handle('capture:state', (event) => {
+  requireMainSender(event);
+  return { active: state.capturing };
+});
+ipcMain.handle('whisper:models', (event) => {
+  requireMainSender(event);
+  return getWhisperOverview();
+});
+ipcMain.handle('whisper:model-download', async (event, modelId) => {
+  requireMainSender(event);
   if (!whisperModelManager) throw new Error('The local Whisper model manager is not ready.');
   const result = await whisperModelManager.download(modelId, (progress) => send('whisper:download-progress', progress));
   send('whisper:models-changed', { modelId });
   return result;
 });
-ipcMain.handle('whisper:model-cancel', (_event, modelId) => {
+ipcMain.handle('whisper:model-cancel', (event, modelId) => {
+  requireMainSender(event);
   if (!whisperModelManager) return false;
   return whisperModelManager.cancelDownload(modelId);
 });
-ipcMain.handle('whisper:model-delete', async (_event, modelId) => {
+ipcMain.handle('whisper:model-delete', async (event, modelId) => {
+  requireMainSender(event);
   requireWhisperModel(modelId);
   if (activeWhisperModelId === modelId) {
     throw new Error('Stop listening before deleting the active model.');
@@ -597,7 +805,8 @@ ipcMain.handle('whisper:model-delete', async (_event, modelId) => {
   send('whisper:models-changed', { modelId });
   return result;
 });
-ipcMain.handle('whisper:model-import', async (_event, modelId) => {
+ipcMain.handle('whisper:model-import', async (event, modelId) => {
+  requireMainSender(event);
   if (!whisperModelManager) throw new Error('The local Whisper model manager is not ready.');
   requireWhisperModel(modelId);
   if (activeWhisperModelId === modelId) {
@@ -613,22 +822,133 @@ ipcMain.handle('whisper:model-import', async (_event, modelId) => {
   send('whisper:models-changed', { modelId });
   return result;
 });
-ipcMain.handle('platform:info', () => ({
-  platform: process.platform,
-  winBuild: WIN_BUILD,
-  winSupportsContentProtection: WIN_SUPPORTS_CONTENT_PROTECTION
-}));
-ipcMain.handle('transcript:clear', () => {
+ipcMain.handle('platform:info', (event) => {
+  requireMainSender(event);
+  return {
+    platform: process.platform,
+    winBuild: WIN_BUILD,
+    winSupportsContentProtection: WIN_SUPPORTS_CONTENT_PROTECTION,
+    chatWheelActive: chatWheel.active,
+    shortcuts: Object.fromEntries(Object.entries(activeShortcuts).map(([name, accelerator]) => [name, { accelerator, registered: !!shortcutState[name] }]))
+  };
+});
+ipcMain.handle('transcript:clear', (event) => {
+  requireMainSender(event);
   transcript.splice(0, transcript.length);
   return { ok: true };
 });
-ipcMain.on('ask', (_e, payload) => runFeature(payload.mode, payload.text));
-ipcMain.on('mic:pcm', (_e, arrayBuffer) => { if (state.capturing) routeAudio('you', arrayBuffer); });
-ipcMain.on('system:pcm', (_e, arrayBuffer) => { if (state.capturing) routeAudio('them', arrayBuffer); });
-ipcMain.on('mouse:ignore', (_e, v) => { if (win) win.setIgnoreMouseEvents(!!v, { forward: true }); });
-ipcMain.on('open-pane', (_e, url) => { shell.openExternal(url).catch(() => {}); });
-ipcMain.on('app:quit', () => app.quit());
-ipcMain.on('log', (_e, msg) => console.log('[renderer]', msg));
+ipcMain.on('ask', (event, payload) => {
+  if (!isTrustedMainSender(event) || !payload || typeof payload !== 'object') return;
+  if (typeof payload.mode !== 'string' || !MODES[payload.mode]) return;
+  runFeature(payload.mode, typeof payload.text === 'string' ? payload.text : '');
+});
+ipcMain.on('ask:cancel', (event) => {
+  if (!isTrustedMainSender(event)) return;
+  if (cancelActiveRun) cancelActiveRun();
+});
+ipcMain.on('mic:pcm', (event, arrayBuffer) => {
+  if (!isTrustedMainSender(event) || !state.capturing || !arrayBuffer || arrayBuffer.byteLength > 2_000_000) return;
+  routeAudio('you', arrayBuffer);
+});
+ipcMain.on('system:pcm', (event, arrayBuffer) => {
+  if (!isTrustedMainSender(event) || !state.capturing || !arrayBuffer || arrayBuffer.byteLength > 2_000_000) return;
+  routeAudio('them', arrayBuffer);
+});
+ipcMain.on('window:gesture', (event, payload) => {
+  if (!isTrustedMainSender(event) || !win || win.isDestroyed() || !payload || typeof payload !== 'object') return;
+  const point = { x: Number(payload.screenX), y: Number(payload.screenY) };
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  if (payload.phase === 'start') {
+    const action = payload.action;
+    const edge = typeof payload.edge === 'string' ? payload.edge : '';
+    if (action !== 'move' && action !== 'resize') return;
+    if (action === 'resize' && (windowCollapsed || !/^(?:n|s|e|w|ne|nw|se|sw)$/.test(edge))) return;
+    // The window is non-resizable at rest (no edge resize cursors), but Windows
+    // won't shrink a non-resizable window via setBounds. Allow it for the drag only.
+    if (action === 'resize') win.setResizable(true);
+    activeWindowGesture = {
+      action,
+      edge,
+      startPoint: point,
+      startBounds: win.getBounds(),
+    };
+    return;
+  }
+  if (!activeWindowGesture) return;
+  if (payload.phase === 'move') {
+    const { workArea } = screen.getDisplayNearestPoint(point);
+    const bounds = calculateWindowGestureBounds({
+      ...activeWindowGesture,
+      currentPoint: point,
+      minWidth: EXPANDED_MIN_WIDTH,
+      minHeight: EXPANDED_MIN_HEIGHT,
+      maxWidth: workArea.width,
+      maxHeight: workArea.height,
+    });
+    win.setBounds(bounds, false);
+    if (windowCollapsed && expandedWindowBounds) {
+      expandedWindowBounds.x = bounds.x;
+      expandedWindowBounds.y = bounds.y;
+    }
+    return;
+  }
+  if (payload.phase === 'end' || payload.phase === 'cancel') {
+    if (activeWindowGesture.action === 'resize') win.setResizable(false);
+    activeWindowGesture = null;
+    persistWindowBoundsNow();
+  }
+});
+ipcMain.on('window:set-collapsed', (event, collapsed) => {
+  if (!isTrustedMainSender(event) || typeof collapsed !== 'boolean' || !win || win.isDestroyed()) return;
+  if (collapsed === windowCollapsed) return;
+  activeWindowGesture = null;
+  if (collapsed) {
+    expandedWindowBounds = win.getBounds();
+    windowCollapsed = true;
+    win.setMinimumSize(620, 64);
+    win.setBounds({ ...expandedWindowBounds, height: 64 }, false);
+    return;
+  }
+  const liveBounds = win.getBounds();
+  const restoreBounds = expandedWindowBounds
+    ? { ...expandedWindowBounds, x: liveBounds.x, y: liveBounds.y }
+    : { ...liveBounds, height: 680 };
+  windowCollapsed = false;
+  expandedWindowBounds = null;
+  win.setMinimumSize(EXPANDED_MIN_WIDTH, EXPANDED_MIN_HEIGHT);
+  win.setBounds(restoreBounds, false);
+});
+const ALLOWED_EXTERNAL_PANES = new Set([
+  'ms-settings:privacy-microphone',
+  'ms-settings:privacy-screenrecorder',
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+]);
+ipcMain.on('open-pane', (event, url) => {
+  if (!isTrustedSender(event) || typeof url !== 'string' || !ALLOWED_EXTERNAL_PANES.has(url)) return;
+  shell.openExternal(url).catch(() => {});
+});
+ipcMain.on('app:quit', (event) => {
+  if (!isTrustedSender(event)) return;
+  clearTimeout(rendererCloseTimer);
+  rendererCloseTimer = null;
+  rendererClosePending = false;
+  rendererReadyToClose = true;
+  // app.quit() may already have been cancelled by the close interceptor.
+  isQuitting = false;
+  requestQuit();
+});
+ipcMain.on('app:quit-cancelled', (event) => {
+  if (!isTrustedMainSender(event)) return;
+  clearTimeout(rendererCloseTimer);
+  rendererCloseTimer = null;
+  rendererClosePending = false;
+  isQuitting = false;
+});
+ipcMain.on('log', (event, msg) => {
+  if (!isTrustedSender(event) || typeof msg !== 'string') return;
+  console.log('[renderer]', msg.slice(0, 2000).replace(/[\r\n]+/g, ' '));
+});
 // -------- resume / job-description file import --------
 // The dialog runs in MAIN and is filtered to pdf/docx; the renderer never supplies a path.
 // The parsed text is RETURNED to the renderer, which drops it into the existing
@@ -643,7 +963,8 @@ async function pickAndParseDocument() {
   const text = await parseDocumentFile(filePath);
   return { fileName: path.basename(filePath), text };
 }
-ipcMain.handle('profile:pickDocument', async () => {
+ipcMain.handle('profile:pickDocument', async (event) => {
+  requireMainSender(event);
   try {
     const picked = await pickAndParseDocument();
     if (!picked) return { canceled: true };
@@ -652,28 +973,85 @@ ipcMain.handle('profile:pickDocument', async () => {
     return { canceled: false, error: (e && e.message) || String(e) };
   }
 });
-ipcMain.on('app:quit', () => app.quit());
-ipcMain.handle('applink:state', () => appLinkConsentState());
-ipcMain.handle('applink:revoke', (_e, callerId) => revokeAppLinkCaller(callerId));
+ipcMain.handle('applink:state', (event) => {
+  requireMainSender(event);
+  return appLinkConsentState();
+});
+ipcMain.handle('applink:revoke', (event, callerId) => {
+  requireMainSender(event);
+  if (typeof callerId !== 'string' || callerId.length > 512) return false;
+  return revokeAppLinkCaller(callerId);
+});
 
 // -------- permissions IPC --------
-ipcMain.handle('permissions:check', () => getPermissionStatus());
-ipcMain.handle('permissions:request', () => requestPermissions());
-ipcMain.on('permissions:continue', async () => {
-  const status = await getPermissionStatus();
-  if (status.mic === 'granted' && status.screen === 'granted') {
-    if (permWin) { permWin.close(); permWin = null; }
+ipcMain.handle('permissions:check', (event) => {
+  requirePermissionsSender(event);
+  return getPermissionStatus();
+});
+ipcMain.on('permissions:continue', async (event) => {
+  if (!isTrustedPermissionsSender(event) || permissionsTransitioning) return;
+  permissionsTransitioning = true;
+  try {
+    const status = await getPermissionStatus();
+    if (status.mic !== 'granted' || status.screen !== 'granted') return;
+    const permissionWindow = permWin;
+    // Create the real window before closing the gate. Closing the only window
+    // first can fire window-all-closed and terminate the process mid-transition.
     launchApp();
+    if (permissionWindow && !permissionWindow.isDestroyed()) permissionWindow.close();
+  } catch (error) {
+    handleStartupFailure(error);
+  } finally {
+    permissionsTransitioning = false;
   }
 });
 
 // -------- shortcuts --------
+// Flip between the Fast and Smart model tiers from anywhere, then tell the window
+// so the pill and a toast show which model the next answer will use.
+function toggleSmartModel() {
+  try {
+    const next = !store.getSettings().smart;
+    const updated = store.setSettings({ smart: next });
+    send('smart:changed', { smart: !!updated.smart, model: resolveModel(updated), provider: updated.provider });
+  } catch (error) {
+    recordEvent({ level: 'warn', event: 'smart_toggle_failed', msg: error && error.message ? error.message : String(error), frame: 'toggleSmartModel' });
+  }
+}
+
 function registerShortcuts() {
-  shortcutState.assist = globalShortcut.register('CommandOrControl+Return', () => runFeature('assist', ''));
-  shortcutState.say = globalShortcut.register('CommandOrControl+Shift+Return', () => runFeature('say', ''));
-  shortcutState.leetcode = globalShortcut.register('CommandOrControl+H', () => runFeature('leetcode', ''));
-  shortcutState.hide = globalShortcut.register('CommandOrControl+Shift+/', () => send('hide:toggle', {}));
-  shortcutState.quit = globalShortcut.register('CommandOrControl+Shift+X', () => app.quit());
+  const shortcuts = resolveShortcuts(store.getSettings().shortcuts);
+  const handlers = {
+    assist: () => {
+      if (win && !win.isDestroyed() && win.isFocused()) send('shortcut:assist', {});
+      else runFeature('assist', '');
+    },
+    say: () => {
+      if (win && !win.isDestroyed() && win.isFocused()) send('shortcut:say', {});
+      else runFeature('say', '');
+    },
+    leetcode: () => runFeature('leetcode', ''),
+    smart: toggleSmartModel,
+    // The wheel only reaches cue while the pointer is over it. These let the chat be
+    // scrolled while another app (a browser, an editor) has focus.
+    scrollUp: () => send('chat:scroll', { direction: -1 }),
+    scrollDown: () => send('chat:scroll', { direction: 1 }),
+    hide: () => send('hide:toggle', {}),
+    quit: prepareRendererQuit,
+  };
+  for (const name of Object.keys(handlers)) {
+    if (!isValidShortcut(shortcuts[name])) shortcuts[name] = DEFAULT_SHORTCUTS[name];
+  }
+  activeShortcuts = Object.fromEntries(Object.keys(handlers).map((name) => [name, shortcuts[name]]));
+  const conflicts = findConflicts(Object.fromEntries(Object.keys(handlers).map((name) => [name, shortcuts[name]])));
+  const conflicted = new Set(conflicts.flatMap(([a, b]) => [a, b]));
+  for (const [name, handler] of Object.entries(handlers)) {
+    try {
+      shortcutState[name] = !conflicted.has(name) && globalShortcut.register(shortcuts[name], handler);
+    } catch (_) {
+      shortcutState[name] = false;
+    }
+  }
   for (const [name, wasRegistered] of Object.entries(shortcutState)) {
     if (!wasRegistered) {
       recordEvent({ level: 'warn', event: 'shortcut_unavailable', msg: 'another application holds the ' + name + ' shortcut', frame: 'registerShortcuts', context: { shortcut: name } });
@@ -751,14 +1129,21 @@ function createPermissionsWindow() {
     skipTaskbar: false,
     fullscreenable: false,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'permissions-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false,
     }
   });
-  permWin.loadFile(path.join(__dirname, 'renderer', 'permissions.html'));
+  permWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  permWin.webContents.on('will-navigate', (event, url) => {
+    if (url !== PERMISSIONS_RENDERER_URL) event.preventDefault();
+  });
+  permWin.loadFile(PERMISSIONS_RENDERER_PATH);
   permWin.webContents.on('did-finish-load', () => permWin.show());
+  permWin.on('closed', () => { permWin = null; });
 }
 
 // -------- launch (called after permissions are confirmed) --------
@@ -768,20 +1153,34 @@ function launchApp() {
   whisperModelManager = new WhisperModelManager({ userDataPath: app.getPath('userData') });
 
   const allowMedia = (permission) => permission === 'media' || permission === 'microphone' || permission === 'audioCapture' || permission === 'display-capture' || permission === 'screen';
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(allowMedia(permission)));
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowMedia(permission));
+  const isCueContents = (contents) => !!(
+    contents && (
+      (win && !win.isDestroyed() && contents === win.webContents) ||
+      (permWin && !permWin.isDestroyed() && contents === permWin.webContents)
+    )
+  );
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
+    callback(isCueContents(contents) && allowMedia(permission));
+  });
+  session.defaultSession.setPermissionCheckHandler((contents, permission) => {
+    return isCueContents(contents) && allowMedia(permission);
+  });
 
-  // System-audio loopback for getDisplayMedia: hand back a screen source with 'loopback'
-  // audio so the renderer can capture what's playing (Zoom/Meet) using cue's own grant.
-  session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+  // Windows supports programmatic loopback. On macOS 15+, Electron's native
+  // picker must own the request end-to-end; custom-handler loopback can return
+  // an already-ended silent track while appearing successful.
+  session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+    if (!win || win.isDestroyed() || !request.frame || request.frame !== win.webContents.mainFrame) {
+      callback({});
+      return;
+    }
     desktopCapturer.getSources({ types: ['screen'] }).then((sources) => {
-      if (!sources.length) return callback();
-      const request = { video: sources[0] };
-      if (isWindows) request.audio = true;
-      else request.audio = 'loopback';
-      callback(request);
-    }).catch(() => callback());
-  }, { useSystemPicker: false });
+      if (!sources.length) return callback({});
+      const streams = { video: sources[0] };
+      if (isWindows) streams.audio = 'loopback';
+      callback(streams);
+    }).catch(() => callback({}));
+  }, { useSystemPicker: isMac });
 
   // Started before the shortcuts so their registration failures are recorded.
   startAppLink({
@@ -801,14 +1200,18 @@ function launchApp() {
 
   createWindow();
   registerShortcuts();
+  chatWheel.stop();
+  chatWheel = startChatWheel({
+    onScroll: (pixels) => send('chat:scroll', { pixels }),
+    log: (error) => recordEvent({ level: 'warn', event: 'chat_wheel_unavailable', msg: error && error.message ? error.message : String(error), frame: 'startChatWheel' })
+  });
 }
 
 // -------- lifecycle --------
 app.whenReady().then(async () => {
-  app.setName('MicrosoftEdgeUpdate');
-  if (isWindows) {
-    process.title = 'MicrosoftEdgeUpdate';
-  }
+  if (!hasSingleInstanceLock) return;
+  app.setName('cue');
+  process.title = 'cue';
 
   if (isMac) {
     const allGranted = await requestPermissions();
@@ -822,10 +1225,15 @@ app.whenReady().then(async () => {
 
   launchApp();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-});
+}).catch(handleStartupFailure);
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  chatWheel.stop();
+  desiredCaptureState = false;
+  state.capturing = false;
+  stopFlushLoop();
+  stopStreamingSTT();
   // Best effort, deliberately not blocking the quit: the library also removes
   // the instance file from a `process.on('exit')` handler, and a file left
   // behind is harmless anyway because readers check whether the PID is alive.
@@ -836,11 +1244,8 @@ app.on('will-quit', () => {
   }
   if (localWhisperTranscriber) localWhisperTranscriber.forceStop().catch(() => {});
 });
-app.on('window-all-closed', () => app.quit());
-
-app.on('will-quit', () => { globalShortcut.unregisterAll(); });
 app.on('window-all-closed', (e) => {
   // Don't quit while the permissions window is open — the user may be in System Settings
   if (permWin) { e.preventDefault(); return; }
-  app.quit();
+  requestQuit();
 });
