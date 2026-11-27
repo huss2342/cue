@@ -153,6 +153,10 @@ function buildResumeBlock(resumeText, limit = 2400) {
   return clip(parsed.raw, limit);
 }
 
+// Large on purpose: Gemini-class context makes ~3k tokens cheap, and a clipped
+// brief is exactly what produces confident wrong answers about the demo.
+const PROJECT_BRIEF_LIMIT = 12000;
+
 function buildJDBlock(jd, limit = 600) {
   if (!jd || !jd.trim()) return '';
   return 'Target Role / Job Description:\n' + clip(jd.trim().replace(/\s+/g, ' '), limit);
@@ -179,6 +183,7 @@ function buildInterviewContext(settings, mode, transcript) {
   const workStyle = settings.workStyle || '';
   const salary    = settings.salaryTarget || '';
   const questions = settings.questionsToAsk || '';
+  const brief     = settings.projectBrief || '';
 
   const hasResume  = resume.trim().length > 0;
   const hasStories = stories.trim().length > 0;
@@ -191,6 +196,18 @@ function buildInterviewContext(settings, mode, transcript) {
     const resumeLimit = (category === 'behavioral' || category === 'experience') ? 2400 : 1400;
     const rb = buildResumeBlock(resume, resumeLimit);
     if (rb) blocks.push('=== Your Background ===\n' + rb);
+  }
+
+  // Demo project — always included in full. The user screen-shares this project,
+  // so questions about what is on screen ("how does this work", "why did you…")
+  // must be answered from its real architecture, whatever the question category.
+  if (brief.trim()) {
+    blocks.push(
+      '=== Demo Project (the candidate built this; the shared screen may be showing it) ===\n' +
+      clip(brief.trim(), PROJECT_BRIEF_LIMIT) + '\n' +
+      'When the screen or the question is about this project, answer as its author using these real details ' +
+      '(names, flows, tradeoffs, numbers). Never invent features, files, or metrics that are not listed here.'
+    );
   }
 
   // Job description — always include when available
@@ -279,4 +296,4 @@ function buildResumeContext(resumeText, jobDescription, mode) {
   return parts.join('\n\n');
 }
 
-module.exports = { buildInterviewContext, buildResumeContext, detectCategory, parseResume };
+module.exports = { buildInterviewContext, buildResumeContext, detectCategory, parseResume, PROJECT_BRIEF_LIMIT };

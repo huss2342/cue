@@ -1874,6 +1874,7 @@
     // Profile tab
     $('#resume-text').value = settings.resumeText || '';
     $('#job-description').value = settings.jobDescription || '';
+    $('#project-brief').value = settings.projectBrief || '';
     // Interview Prep tab
     $('#star-stories').value = settings.starStories || '';
     $('#why-company').value = settings.whyCompany || '';
@@ -1965,6 +1966,7 @@
     const ready = [
       settings.resumeText ? '✓ resume' : null,
       settings.jobDescription ? '✓ JD' : null,
+      settings.projectBrief ? '✓ demo project' : null,
       settings.starStories ? '✓ stories' : null,
       settings.salaryTarget ? '✓ salary' : null
     ].filter(Boolean);
@@ -2192,6 +2194,7 @@
       },
       resumeText: $('#resume-text').value.trim(),
       jobDescription: $('#job-description').value.trim(),
+      projectBrief: $('#project-brief').value.trim(),
       starStories: $('#star-stories').value.trim(),
       whyCompany: $('#why-company').value.trim(),
       whyLeaving: $('#why-leaving').value.trim(),

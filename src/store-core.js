@@ -19,6 +19,7 @@ const SENSITIVE_FIELDS = Object.freeze([
   'resumeContext',
   'resumeText',
   'jobDescription',
+  'projectBrief',
   'starStories',
   'whyCompany',
   'whyLeaving',

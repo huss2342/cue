@@ -33,6 +33,9 @@ const DEFAULTS = {
   // Tab 2: Profile
   resumeText: '',
   jobDescription: '',
+  // Brief on the one project the user demos on a screen share, so answers about
+  // what is on screen come from the real architecture, not a guess.
+  projectBrief: '',
   // Tab 3: Interview Prep
   starStories: '',       // 3-5 behavioral STAR stories in plain English
   whyCompany: '',        // Why do you want to work here?

@@ -123,3 +123,35 @@ test('buildInterviewContext: JD tailor note included when JD is set', () => {
   assert.ok(ctx !== null);
   assert.ok(ctx.includes('Tailor'), 'should include tailor note when JD is set');
 });
+
+// ── Demo project brief ────────────────────────────────────────────────────────
+test('the demo project brief is included in every non-coding mode and question category', () => {
+  const settings = { projectBrief: 'PRM: React 19 SPA, Express API, PostgreSQL via Prisma.' };
+  const questions = [
+    'How does this import flow work?',            // technical
+    'Tell me about a time you shipped fast',      // behavioral
+    'Why do you want to work here?',              // motivation
+    'What are your salary expectations?',         // compensation
+    'Nice to meet you',                           // general
+  ];
+  for (const text of questions) {
+    const result = buildInterviewContext(settings, 'assist', [{ channel: 'them', text }]);
+    assert.ok(result, `context for "${text}" should not be null`);
+    assert.match(result, /Demo Project/);
+    assert.match(result, /React 19 SPA, Express API/);
+    assert.match(result, /Never invent/);
+  }
+});
+
+test('the demo project brief stays out of coding problems', () => {
+  const settings = { projectBrief: 'PRM: React 19 SPA.' };
+  assert.equal(buildInterviewContext(settings, 'leetcode', []), null);
+});
+
+test('a long demo project brief is kept far beyond the resume limits', () => {
+  const { PROJECT_BRIEF_LIMIT } = require('../src/interview-context');
+  const brief = 'x'.repeat(8000) + 'TAIL_MARKER';
+  const result = buildInterviewContext({ projectBrief: brief }, 'assist', []);
+  assert.ok(PROJECT_BRIEF_LIMIT >= 8000);
+  assert.match(result, /TAIL_MARKER/);
+});
