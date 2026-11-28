@@ -140,6 +140,7 @@ test('the demo project brief is included in every non-coding mode and question c
     assert.match(result, /Demo Project/);
     assert.match(result, /React 19 SPA, Express API/);
     assert.match(result, /Never invent/);
+    assert.match(result, /never invent durations/);
   }
 });
 
@@ -150,8 +151,8 @@ test('the demo project brief stays out of coding problems', () => {
 
 test('a long demo project brief is kept far beyond the resume limits', () => {
   const { PROJECT_BRIEF_LIMIT } = require('../src/interview-context');
-  const brief = 'x'.repeat(8000) + 'TAIL_MARKER';
+  const brief = 'x'.repeat(14000) + 'TAIL_MARKER';
   const result = buildInterviewContext({ projectBrief: brief }, 'assist', []);
-  assert.ok(PROJECT_BRIEF_LIMIT >= 8000);
+  assert.ok(PROJECT_BRIEF_LIMIT >= 14000);
   assert.match(result, /TAIL_MARKER/);
 });

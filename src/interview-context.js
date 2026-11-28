@@ -155,7 +155,7 @@ function buildResumeBlock(resumeText, limit = 2400) {
 
 // Large on purpose: Gemini-class context makes ~3k tokens cheap, and a clipped
 // brief is exactly what produces confident wrong answers about the demo.
-const PROJECT_BRIEF_LIMIT = 12000;
+const PROJECT_BRIEF_LIMIT = 16000;
 
 function buildJDBlock(jd, limit = 600) {
   if (!jd || !jd.trim()) return '';
@@ -206,7 +206,9 @@ function buildInterviewContext(settings, mode, transcript) {
       '=== Demo Project (the candidate built this; the shared screen may be showing it) ===\n' +
       clip(brief.trim(), PROJECT_BRIEF_LIMIT) + '\n' +
       'When the screen or the question is about this project, answer as its author using these real details ' +
-      '(names, flows, tradeoffs, numbers). Never invent features, files, or metrics that are not listed here.'
+      '(names, flows, tradeoffs, numbers). Never invent features, files, or metrics that are not listed here. ' +
+      'For stories (hardest bug, leadership, conflict, deadlines) use only the stories written here; never invent ' +
+      'durations, hours, team sizes, dates, outcomes, or bugs. If a detail is not listed, speak in general terms instead of making one up.'
     );
   }
 
