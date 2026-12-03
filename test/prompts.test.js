@@ -104,3 +104,20 @@ test('leetcode mode never applies AI rules (coding answers stay strict)', () => 
   assert.ok(!withRules.includes(RULES), 'leetcode must not leak user rules into the prompt');
   assert.match(withRules, /competitive programmer/);
 });
+
+test('spoken modes tell the model not to use code formatting unless code is asked for', () => {
+  for (const [name, mode] of Object.entries(MODES)) {
+    if (name === 'leetcode') continue;
+    const system = mode.buildSystem('', '');
+    assert.match(system, /no backticks and no code blocks/, `${name} must forbid code formatting`);
+    assert.match(system, /explicitly asks for code/, `${name} must still allow code when asked`);
+  }
+  assert.match(MODES.leetcode.buildSystem('', ''), /fenced code block/);
+});
+
+test('words-to-say modes are plain text so stray backticks are dropped before display', () => {
+  assert.equal(MODES.say.plainText, true);
+  assert.equal(MODES.answerThis.plainText, true);
+  assert.ok(!MODES.leetcode.plainText);
+  assert.ok(!MODES.assist.plainText);
+});

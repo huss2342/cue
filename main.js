@@ -759,7 +759,14 @@ async function runFeature(mode, userText) {
           system,
           turns: [{ role: 'user', text: built }],
           imageDataUrl,
-          onToken: (t) => { if (streamSettled) return; rearm(); send('llm:token', { text: t }); }
+          // Live answers ask for a faster, lighter-thinking model call; coding solves do not.
+          quick: mode !== 'leetcode',
+          onToken: (t) => {
+            if (streamSettled) return;
+            rearm();
+            const text = def.plainText ? t.replace(/`/g, '') : t;
+            if (text) send('llm:token', { text });
+          }
         }),
         stalled,
         cancelPromise

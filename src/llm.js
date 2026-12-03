@@ -272,7 +272,15 @@ async function streamAnthropic({ apiKey, model, system, turns, imageDataUrl, max
 
 const GEMINI_THINKING_HEADROOM_TOKENS = 8192;
 
-async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTokens, onToken }) {
+// Gemini 3 models think at a high level by default, and that thinking is most of the
+// wait before the first word (measured on cue's spoken prompts with gemini-3.8-flash:
+// about 5.8 s to the first token at the default level, about 1.7 s at LOW). Live answers
+// on the Fast tier ask for LOW. The Smart tier and coding solves keep the model's default.
+function geminiThinkingLevel(model, tier, quick) {
+  return quick && tier === 'fast' && /^gemini-3/i.test(model || '') ? 'LOW' : null;
+}
+
+async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTokens, thinkingLevel, onToken }) {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
   const contents = turns.map((t, i) => {
@@ -287,9 +295,19 @@ async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTok
   // Gemini 2.5+/3.x "thinking" tokens are billed and counted against maxOutputTokens.
   // Without headroom a tight Concise cap can be spent thinking and return no visible
   // answer. The prompt, not this cap, keeps the spoken answer short.
-  const stream = await ai.models.generateContentStream({
-    model, contents, config: { systemInstruction: system, maxOutputTokens: maxTokens + GEMINI_THINKING_HEADROOM_TOKENS }
-  });
+  const config = { systemInstruction: system, maxOutputTokens: maxTokens + GEMINI_THINKING_HEADROOM_TOKENS };
+  if (thinkingLevel) config.thinkingConfig = { thinkingLevel };
+  let stream;
+  try {
+    stream = await ai.models.generateContentStream({ model, contents, config });
+  } catch (error) {
+    // A model that does not accept this thinking level answers 400 before streaming
+    // anything: ask again at the model's own default rather than failing the answer.
+    const text = String((error && error.message) || error);
+    if (!thinkingLevel || !/thinking.?level/i.test(text)) throw error;
+    delete config.thinkingConfig;
+    stream = await ai.models.generateContentStream({ model, contents, config });
+  }
   let full = '';
   for await (const chunk of stream) {
     const t = chunk && chunk.text;
@@ -444,6 +462,7 @@ function createLLM(settings) {
     async stream(params) {
       if (!ready) throw new Error(configurationError || `Complete the ${provider} provider settings.`);
       const args = { apiKey, baseURL, endpoint, model, maxTokens, ...params, turns: sanitizeTurns(params.turns) };
+      args.thinkingLevel = provider === 'gemini' ? geminiThinkingLevel(model, settings.smart ? 'smart' : 'fast', params.quick) : null;
       try {
         if (provider === 'openai') return await streamOpenAI(args);
         if (provider === CUSTOM_PROVIDER) return await streamOpenAI(args);
@@ -464,6 +483,7 @@ function createLLM(settings) {
 module.exports = {
   createLLM,
   resolveModel,
+  geminiThinkingLevel,
   GEMINI_DEFAULT_MODELS,
   formatProviderErrorMessage,
   isQuotaError,

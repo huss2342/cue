@@ -5,9 +5,28 @@ const { OPTIONAL_API_KEY_PLACEHOLDER } = require('../src/openai-compatible');
 
 let capturedClientOptions = null;
 let capturedCompletionRequest = null;
+let geminiRequests = [];
+let geminiFailOnThinkingLevel = false;
 const originalModuleLoad = Module._load;
 
 Module._load = function loadWithOpenAIStub(request, parent, isMain) {
+  if (request === '@google/genai') {
+    return {
+      GoogleGenAI: class FakeGoogleGenAI {
+        constructor() {
+          this.models = {
+            generateContentStream: async (req) => {
+              geminiRequests.push(JSON.parse(JSON.stringify(req)));
+              if (geminiFailOnThinkingLevel && req.config.thinkingConfig) {
+                throw new Error('got status: 400. Thinking level LOW is not supported for this model.');
+              }
+              return [{ text: 'ok' }];
+            }
+          };
+        }
+      }
+    };
+  }
   if (request === 'openai') {
     return class FakeOpenAI {
       constructor(clientOptions) {
@@ -58,6 +77,51 @@ function createCustomSettings(overrides = {}) {
 test.beforeEach(() => {
   capturedClientOptions = null;
   capturedCompletionRequest = null;
+  geminiRequests = [];
+  geminiFailOnThinkingLevel = false;
+});
+
+function geminiSettings(overrides = {}) {
+  return {
+    provider: 'gemini',
+    smart: false,
+    apiKeys: { gemini: 'test-key' },
+    models: { gemini: { fast: 'gemini-3.8-flash', smart: 'gemini-3.1-pro-preview' } },
+    ...overrides
+  };
+}
+
+async function streamGeminiOnce(settings, params = {}) {
+  const tokens = [];
+  const text = await createLLM(settings).stream({
+    system: 'Be brief.', turns: [{ role: 'user', text: 'Hi' }], onToken: (t) => tokens.push(t), ...params
+  });
+  return { text, tokens };
+}
+
+test('live Fast-tier Gemini 3 answers ask for LOW thinking to cut time to first word', async () => {
+  await streamGeminiOnce(geminiSettings(), { quick: true });
+  assert.equal(geminiRequests.length, 1);
+  assert.deepEqual(geminiRequests[0].config.thinkingConfig, { thinkingLevel: 'LOW' });
+});
+
+test('Smart tier, coding solves and older Gemini models keep the default thinking level', async () => {
+  await streamGeminiOnce(geminiSettings({ smart: true }), { quick: true });
+  await streamGeminiOnce(geminiSettings(), { quick: false });
+  await streamGeminiOnce(geminiSettings(), {});
+  await streamGeminiOnce(geminiSettings({ models: { gemini: { fast: 'gemini-2.5-flash', smart: 'gemini-2.5-pro' } } }), { quick: true });
+  assert.equal(geminiRequests.length, 4);
+  for (const req of geminiRequests) assert.equal(req.config.thinkingConfig, undefined);
+});
+
+test('a Gemini model that rejects the thinking level is asked again at its default', async () => {
+  geminiFailOnThinkingLevel = true;
+  const { text, tokens } = await streamGeminiOnce(geminiSettings(), { quick: true });
+  assert.equal(text, 'ok');
+  assert.deepEqual(tokens, ['ok']);
+  assert.equal(geminiRequests.length, 2);
+  assert.deepEqual(geminiRequests[0].config.thinkingConfig, { thinkingLevel: 'LOW' });
+  assert.equal(geminiRequests[1].config.thinkingConfig, undefined);
 });
 
 test('routes the Custom provider through the configured OpenAI-compatible endpoint', async () => {

@@ -15,7 +15,10 @@ const SPOKEN_RESPONSE_RULES =
   'Lead with the answer. Use short sentences, short paragraphs, plain language, and a natural conversational rhythm. ' +
   'Avoid dense math, raw LaTeX, symbol-heavy derivations, and unexplained jargon unless the user explicitly asks for that level of technical detail. ' +
   'When math or a technical term is necessary, explain the meaning and practical conclusion in ordinary words first, then use only the minimum notation needed. ' +
-  'Prefer a concrete example over an abstract derivation. Do not turn a simple answer into a lecture.';
+  'Prefer a concrete example over an abstract derivation. Do not turn a simple answer into a lecture. ' +
+  'Write plain text with no code formatting: no backticks and no code blocks. Write file names, commands, ' +
+  'settings and other technical terms as ordinary words in the sentence. The only exception is when the user ' +
+  'explicitly asks for code or a coding problem is the question; then put only the code itself in one fenced code block.';
 
 function buildSystem(base, contextBlock) {
   const prompt = contextBlock ? contextBlock + '\n\n' + base : base;
@@ -73,6 +76,7 @@ const MODES = {
     userBubble: 'What should I say?',
     small: false,
     resumeMode: 'say',
+    plainText: true,    // words to say aloud: main.js drops any stray backticks
     buildSystem(contextBlock, aiRules) {
       return applyRules(buildSystem(
         'You are cue, whispering the perfect reply to the candidate during a live interview. ' +
@@ -172,6 +176,7 @@ const MODES = {
     userBubble: null,   // bubble set dynamically from the question text
     small: false,
     resumeMode: 'say',  // same context budget as 'say'
+    plainText: true,
     buildSystem(contextBlock, aiRules) {
       return applyRules(buildSystem(
         'You are cue, whispering a direct answer to the candidate for ONE specific question. ' +
