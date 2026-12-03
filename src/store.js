@@ -17,6 +17,9 @@ const MAX_AI_RULES_CHARS = 2000;
 const DEFAULTS = {
   provider: 'openai',
   sttProvider: 'auto',
+  // Microphone picked in the top bar. Empty id = the Windows default. The label is
+  // kept so the choice survives the device getting a new id (another USB port).
+  micDevice: { id: '', label: '' },
   localWhisper: {
     modelId: 'base.en',
     language: 'auto',

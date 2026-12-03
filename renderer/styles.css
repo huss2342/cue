@@ -88,6 +88,27 @@ html, body {
   opacity: 0.85;
 }
 .drag-label { color: rgba(255,255,255,0.9); }
+/* Microphone picker in the top bar: always one click away. */
+.tb-mic {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 28px; padding: 0 4px 0 8px; border-radius: var(--r-pill);
+  background: rgba(255,255,255,0.06);
+  color: rgba(255,255,255,0.9);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.tb-mic:hover { background: rgba(255,255,255,0.10); }
+.tb-mic:focus-within { box-shadow: 0 0 0 2px rgba(109,140,255,0.55); }
+.tb-mic-icon { display: inline-flex; flex: 0 0 auto; }
+.tb-mic select {
+  max-width: 190px; min-width: 0; height: 26px;
+  border: 0; outline: none; background: transparent;
+  color: inherit; font: inherit; font-size: 12px; font-weight: 600;
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+  cursor: pointer;
+}
+.tb-mic select option { background: #1c1e26; color: #fff; }
+.tb-mic.fallback { color: #ffcf7a; }
 .tb-divider { width: 1px; height: 20px; background: rgba(255,255,255,0.10); margin: 0 2px; }
 #toolbar button { border: none; background: transparent; color: #fff; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background 140ms ease, transform 140ms ease; }
 .tb-logo { width: 28px; height: 28px; border-radius: 50%; background: rgba(255,255,255,0.06) !important; }
@@ -1681,6 +1702,7 @@ html[data-text-size="large"] .ai-text { font-size: 17px; line-height: 1.72; }
   #toolbar { min-height: 44px; }
   .drag-pill { min-width: 72px; }
   .drag-label { display: none; }
+  .tb-mic select { max-width: 130px; }
   .tb-hide { padding-inline: 9px; }
   #panel { padding: 15px 15px 13px; }
   #messages { max-height: min(48vh, calc(100vh - 286px)); }

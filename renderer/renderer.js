@@ -8,6 +8,7 @@
 
   // ---- paint icons -------------------------------------------------------
   $('#logo-btn').innerHTML = icon('logo', { size: 18 });
+  $('.tb-mic-icon').innerHTML = icon('mic', { size: 14 });
   $('.tb-hide .chev').innerHTML = icon('chevron-down', { size: 14 });
   $('#quit-btn').innerHTML = icon('x', { size: 14 });
   document.querySelector('.act[data-mode="assist"] .ic').innerHTML = icon('sparkles', { size: 16 });
@@ -807,6 +808,90 @@
     if (captureActive) startMic();
   };
 
+  // ---- microphone picker (top bar) ----
+  // Lists every connected mic plus the Windows default. The choice is saved and applied
+  // at once; a saved mic that is not connected falls back to the default until it is back.
+  const micSelect = $('#mic-select');
+  const micPicker = $('#mic-picker');
+  let micFallbackNoticeShown = false;
+  // "Default - Microphone (1200W Camera) (0c45:6366)" -> "1200W Camera"
+  function cleanDeviceLabel(label) {
+    const name = String(label || '')
+      .replace(/^(Default|Communications) - /, '')
+      .replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')
+      .trim();
+    const wrapped = /^Microphone \((.+)\)$/i.exec(name);
+    return wrapped ? wrapped[1].trim() : name;
+  }
+  async function listMics() {
+    try {
+      return (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+    } catch (_) { return []; }
+  }
+  function savedMic() {
+    const saved = settings && settings.micDevice;
+    return saved && (saved.id || saved.label) ? saved : null;
+  }
+  // The saved choice resolved against the mics connected right now: by id, then by name.
+  async function resolveMicDeviceId(mics) {
+    const saved = savedMic();
+    if (!saved) return '';
+    const list = mics || await listMics();
+    const byId = saved.id && list.find((d) => d.deviceId === saved.id);
+    if (byId) return byId.deviceId;
+    const byLabel = saved.label && list.find((d) => d.deviceId !== 'default' && d.deviceId !== 'communications' && cleanDeviceLabel(d.label) === saved.label);
+    return byLabel ? byLabel.deviceId : '';
+  }
+  async function renderMicPicker() {
+    if (!micSelect || micSelect.matches(':focus')) return; // don't rebuild an open list
+    const mics = await listMics();
+    const defaultMic = mics.find((d) => d.deviceId === 'default');
+    const realMics = mics.filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const selectedId = await resolveMicDeviceId(mics);
+    const saved = savedMic();
+    const options = [{ value: '', text: defaultMic && defaultMic.label ? `Default (${cleanDeviceLabel(defaultMic.label)})` : 'Default mic' }]
+      .concat(realMics.map((d, i) => ({ value: d.deviceId, text: cleanDeviceLabel(d.label) || `Microphone ${i + 1}` })));
+    // A saved mic that is unplugged stays visible, so it is clear what cue fell back from.
+    if (saved && !selectedId) options.push({ value: '__missing__', text: `${saved.label || 'Saved mic'} (not connected)`, disabled: true });
+    micSelect.replaceChildren(...options.map((o) => {
+      const el = document.createElement('option');
+      el.value = o.value;
+      el.textContent = o.text;
+      if (o.disabled) el.disabled = true;
+      return el;
+    }));
+    micSelect.value = selectedId;
+    const fellBack = !!(saved && !selectedId);
+    micPicker.classList.toggle('fallback', fellBack);
+    const current = options.find((o) => o.value === micSelect.value);
+    micSelect.setAttribute('aria-label', fellBack
+      ? `Microphone: ${saved.label || 'your saved mic'} is not connected, using ${current ? current.text : 'the default mic'}`
+      : `Microphone: ${current ? current.text : 'default'}`);
+    if (fellBack && !micFallbackNoticeShown) {
+      micFallbackNoticeShown = true;
+      showStatus(`${saved.label || 'Your picked mic'} is not connected, so cue is using ${current ? current.text : 'the default mic'}. It switches back when that mic is plugged in.`);
+    }
+    if (!fellBack) micFallbackNoticeShown = false;
+  }
+  micSelect.addEventListener('change', async () => {
+    const id = micSelect.value;
+    const label = id ? (micSelect.selectedOptions[0]?.textContent || '') : '';
+    try {
+      settings = await cue.settingsSet({ micDevice: { id, label } });
+    } catch (error) {
+      showStatus('Could not save the microphone choice: ' + (error?.message || String(error)));
+      return;
+    }
+    cue.log('microphone switched to ' + (label || 'the default mic'));
+    showToast('Mic: ' + (label || micSelect.selectedOptions[0]?.textContent || 'default'), 1800);
+    micSelect.blur();
+    await renderMicPicker();
+    // Reconnect straight away on the new device.
+    stopMic();
+    nextMicTryAt = 0;
+    listeningWatchdog();
+  });
+
   // A source can stop without an error: a headset is unplugged, the default device
   // changes, or Windows hands the device to another app. Each source reports when it
   // last delivered audio (it delivers silence too, ~4 times a second); a source that has
@@ -840,6 +925,7 @@
       deviceChangeTimer = setTimeout(() => {
         if (!captureActive) return;
         cue.log('audio devices changed; reconnecting mic and PC audio to the current defaults');
+        void renderMicPicker();
         stopMic();
         stopSystemAudio();
         nextMicTryAt = 0;
@@ -941,15 +1027,27 @@
     const attempt = { cancelled: false, stream: null, context: null, processor: null };
     micStartAttempt = attempt;
     try {
-      attempt.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-          sampleRate: 16000
-        }
-      });
+      const micConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+        sampleRate: 16000
+      };
+      const chosenMicId = await resolveMicDeviceId();
+      if (attempt.cancelled || !captureActive) return;
+      try {
+        attempt.stream = await navigator.mediaDevices.getUserMedia({
+          audio: chosenMicId ? { ...micConstraints, deviceId: { exact: chosenMicId } } : micConstraints
+        });
+      } catch (deviceError) {
+        // The picked mic vanished or is busy: keep listening on the default instead.
+        if (!chosenMicId || attempt.cancelled || !captureActive) throw deviceError;
+        cue.log('picked mic failed (' + deviceError.name + '); using the default mic');
+        attempt.stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints });
+        micPicker.classList.add('fallback');
+        showStatus('The picked mic could not be opened (it may be in use by another app), so cue is using the default mic.');
+      }
       if (attempt.cancelled || !captureActive) return;
       // getUserMedia can resolve with a stream that has no usable audio track
       // (e.g. a virtual/placeholder device, or a device that was unplugged
@@ -1003,6 +1101,7 @@
         stopMic();
       }, { once: true });
       lastPcmAt.mic = Date.now();
+      void renderMicPicker();
       micStream = attempt.stream;
       audioCtx = attempt.context;
       micWorklet = attempt.processor;

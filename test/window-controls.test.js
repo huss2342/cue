@@ -55,3 +55,18 @@ test('collapsed mode shrinks the native window and restores its full bounds', ()
   assert.match(main, /height:\s*64/);
   assert.match(main, /expandedWindowBounds/);
 });
+
+test('the microphone picker sits in the top bar next to the drag handle', () => {
+  const toolbar = html.slice(html.indexOf('id="toolbar"'), html.indexOf('id="panel-wrap"'));
+  assert.match(toolbar, /id="move-handle"[\s\S]*id="mic-picker"[\s\S]*<select id="mic-select" aria-label="Microphone cue listens to">/);
+  assert.match(styles, /\.tb-mic \{[\s\S]*-webkit-app-region: no-drag/);
+});
+
+test('the picked mic is saved, applied at once, and falls back to the default when missing', () => {
+  assert.match(renderer, /settings = await cue\.settingsSet\(\{ micDevice: \{ id, label \} \}\)/);
+  assert.match(renderer, /deviceId: \{ exact: chosenMicId \}/);
+  assert.match(renderer, /picked mic failed .*using the default mic/);
+  assert.match(renderer, /\(not connected\)/);
+  const change = renderer.slice(renderer.indexOf("micSelect.addEventListener('change'"), renderer.indexOf('// A source can stop without an error'));
+  assert.match(change, /stopMic\(\);\s*nextMicTryAt = 0;\s*listeningWatchdog\(\);/);
+});
