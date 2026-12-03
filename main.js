@@ -5,6 +5,7 @@ const os = require('os');
 const store = require('./src/store');
 const { captureScreenshot } = require('./src/screen');
 const { createSTT } = require('./src/stt');
+const { BatchTranscriber } = require('./src/batch-transcriber');
 const { parseDocumentFile } = require('./src/resume');
 const { createLLM, resolveModel } = require('./src/llm');
 const { startChatWheel } = require('./src/chat-wheel');
@@ -79,14 +80,10 @@ let persistWindowBoundsNow = () => {};
 // -------- capture / transcript state --------
 const state = { capturing: false, busy: false, transcribing: { you: false, them: false } };
 let sttDisabled = false; // set when the key can't reach any speech model (stops retry spam)
-const buffers = { you: [], them: [] };
 const transcript = []; // { channel, text, ts } — capped at MAX_TRANSCRIPT_TURNS
 const MAX_TRANSCRIPT_TURNS = 200; // ~30–40 minutes of conversation at normal pace
-const FLUSH_MS = 900;
 const STREAM_INACTIVITY_MS = 25000; // abort a stalled LLM stream so state.busy can't wedge forever
-const MIN_BYTES = Math.floor(16000 * 2 * 0.12); // ~0.12s
 const RMS_GATE = 180;
-let flushTimer = null;
 let whisperModelManager = null;
 let localWhisperTranscriber = null;
 let activeWhisperModelId = null;
@@ -315,7 +312,11 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
-      spellcheck: false
+      spellcheck: false,
+      // cue listens from launch, with no click: audio contexts must start without a
+      // gesture, and capture must keep running while the overlay is hidden.
+      autoplayPolicy: 'no-user-gesture-required',
+      backgroundThrottling: false
     }
   };
 
@@ -457,77 +458,119 @@ function keepOverlayOnTop(target) {
   });
 }
 
-// -------- STT flushing (batch mode fallback) --------
-async function flushChannel(channel) {
-  if (state.transcribing[channel]) return;
-  const chunks = buffers[channel];
-  if (!chunks.length) return;
-  const pcm = Buffer.concat(chunks);
-  buffers[channel] = [];
-  if (pcm.length < MIN_BYTES) return;
-  if (rms16(pcm) < RMS_GATE) return; // silence gate
+// -------- batch transcription (providers without a streaming API) --------
+// Audio is cut at natural pauses and sent one utterance at a time (src/batch-transcriber.js).
+// A failed request never turns listening off on its own: a rate limit waits and retries,
+// a network or server error retries once, and only a rejected key or model (which needs
+// the user to change a setting) stops transcription.
+const STT_RATE_LIMIT_WAIT_MS = 15000;
+const STT_NOTICE_INTERVAL_MS = 60000;
+const TRANSCRIPT_SETTLE_MS = 4000;
+// Clips shorter than this are a cough or a click, not words, and speech models invent
+// whole sentences for them. (Utterances include ~300 ms of lead-in, so "yes" still passes.)
+const STT_MIN_UTTERANCE_BYTES = 16000 * 2 * 0.5;
+let batchTranscriber = null;
+let sttPausedUntil = 0;
+let lastSttNoticeAt = 0;
 
-  state.transcribing[channel] = true;
-  try {
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+async function transcribeUtterance(channel, pcm) {
+  if (sttDisabled) return null;
+  if (pcm.length < STT_MIN_UTTERANCE_BYTES || rms16(pcm) < RMS_GATE) return null; // a blip or near-silence
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const wait = sttPausedUntil - Date.now();
+    if (wait > 0) await sleep(wait);
+    if (sttDisabled || !batchTranscriber) return null;
     const settings = store.getSettings();
     const stt = createSTT(settings);
     if (!stt.available) {
-      if (!sttDisabled) { sttDisabled = true; send('status', { message: 'No transcription key set. Add an OpenAI (Whisper), Deepgram, or Gemini key in Settings to enable listening. Screen/LeetCode features work without it.' }); }
-      return;
+      if (!sttDisabled) {
+        sttDisabled = true;
+        send('status', { message: 'No transcription key set. Add an OpenAI (Whisper), Deepgram, or Gemini key in Settings to enable listening. Screen/LeetCode features work without it.' });
+      }
+      return null;
     }
     const res = await stt.transcribe(pcm);
-    if (res.error) {
-      handleSttError(res.error, settings);
-      return;
-    }
-    if (res.text && res.text.trim() && res.text.trim().length > 1 && !/^[?!.,;:\-…]+$/.test(res.text.trim())) {
-      const turn = { channel, text: res.text.trim(), ts: Date.now() };
-      pushTranscript(turn);
-      send('transcript', turn);
-    }
-  } catch (e) {
-    const currentSettings = store.getSettings();
-    const message = safeErrorMessage(e, { secrets: Object.values(currentSettings.apiKeys || {}) });
-    const diagnostic = providerErrorDiagnostic(e);
-    console.log('[stt] error', message);
-    recordEvent({ level: 'error', event: 'stt_failed', code: diagnostic.code, msg: diagnostic.message, frame: 'flushChannel', context: { channel } });
-  } finally {
-    state.transcribing[channel] = false;
+    if (!res.error) return res;
+    if (handleSttError(res.error, settings) !== 'retry') return null;
   }
+  return null;
 }
 
 function handleSttError(err, settings) {
   const secrets = Object.values(settings.apiKeys || {});
   const safeMessage = safeErrorMessage(err, { secrets, fallback: 'The transcription provider returned an error.' });
   const diagnostic = providerErrorDiagnostic(err);
-  const diagnosticStatus = Number(err && err.status);
+  const status = Number(err && err.status);
   console.log('[stt] error', err.provider, err.status, err.code, safeMessage);
-  // Recorded before the early return, because the second and hundredth
-  // occurrence still tell you the state cue is stuck in.
   recordEvent({
     level: 'error',
     event: 'stt_rejected',
     code: diagnostic.code,
     msg: diagnostic.message,
     frame: 'handleSttError',
-    context: { provider: err.provider, status: Number.isFinite(diagnosticStatus) ? diagnosticStatus : null, alreadyDisabled: sttDisabled },
+    context: { provider: err.provider, status: Number.isFinite(status) ? status : null, alreadyDisabled: sttDisabled },
   });
-  if (sttDisabled) return;
-  const isQuota = err.status === 429 || err.code === 'RESOURCE_EXHAUSTED' || (err.message && err.message.includes('Quota exceeded'));
-  const noAccess = err.status === 403 || err.status === 401 || err.code === 'model_not_found' || isQuota;
-  sttDisabled = true; // stop hammering the API every few seconds
-  if (noAccess) {
-    send('status', { message: `Transcription off: your ${err.provider} key was rejected or hit a quota limit. Update your key in Settings to resume.` });
-  } else {
-    send('status', { message: 'Transcription error (' + err.provider + '): ' + safeMessage });
+  const signal = `${err.code || ''} ${err.message || ''}`;
+  const needsUserFix = status === 401 || status === 403 || status === 404 || err.code === 'model_not_found';
+  if (needsUserFix) {
+    if (!sttDisabled) {
+      sttDisabled = true;
+      send('status', { message: `Transcription off: your ${err.provider} key or model was rejected. Update it in Settings to resume.` });
+    }
+    return 'disabled';
   }
+  const now = Date.now();
+  const rateLimited = status === 429 || /RESOURCE_EXHAUSTED|\b429\b|quota|rate.?limit/i.test(signal);
+  if (rateLimited) sttPausedUntil = Math.max(sttPausedUntil, now + STT_RATE_LIMIT_WAIT_MS);
+  if (now - lastSttNoticeAt > STT_NOTICE_INTERVAL_MS) {
+    lastSttNoticeAt = now;
+    send('status', {
+      message: rateLimited
+        ? `${err.provider} is rate-limiting transcription. cue keeps listening and retries automatically.`
+        : `Transcription hiccup (${err.provider}): ${safeMessage}. cue keeps listening and retries automatically.`
+    });
+  }
+  return 'retry';
 }
 
-function startFlushLoop() {
-  if (flushTimer) return;
-  flushTimer = setInterval(() => { flushChannel('you'); flushChannel('them'); }, FLUSH_MS);
+function startBatchTranscriber() {
+  if (batchTranscriber) return;
+  sttPausedUntil = 0;
+  batchTranscriber = new BatchTranscriber({
+    transcribe: transcribeUtterance,
+    onTranscript: (channel, text, endedAt) => {
+      const clean = String(text || '').trim();
+      if (clean.length <= 1 || /^[?!.,;:\-…]+$/.test(clean)) return;
+      const turn = { channel, text: clean, ts: endedAt || Date.now() };
+      pushTranscript(turn);
+      send('transcript', turn);
+    },
+    onError: (channel, error) => {
+      const currentSettings = store.getSettings();
+      const message = safeErrorMessage(error, { secrets: Object.values(currentSettings.apiKeys || {}) });
+      const diagnostic = providerErrorDiagnostic(error);
+      console.log('[stt] error', message);
+      recordEvent({ level: 'error', event: 'stt_failed', code: diagnostic.code, msg: diagnostic.message, frame: 'transcribeUtterance', context: { channel } });
+    },
+  });
 }
-function stopFlushLoop() { if (flushTimer) { clearInterval(flushTimer); flushTimer = null; } }
+
+function stopBatchTranscriber() {
+  if (!batchTranscriber) return;
+  batchTranscriber.stop();
+  batchTranscriber = null;
+}
+
+// Waits briefly for words that were just spoken to reach the transcript, so a reply
+// requested right after the interviewer stops talking is built from their question.
+async function settleTranscript() {
+  if (!batchTranscriber || !batchTranscriber.hasPending()) return;
+  try {
+    await batchTranscriber.settle(TRANSCRIPT_SETTLE_MS);
+  } catch (_) { /* best effort: answer with what was transcribed */ }
+}
 
 // -------- streaming STT setup --------
 function initStreamingSTT() {
@@ -552,7 +595,7 @@ function initStreamingSTT() {
         stopStreamingSTT(); // close WebSockets and clear keep-alive intervals
         if (batchFallbackAvailable) {
           send('status', { message: `Streaming transcription (${err.provider}) error: ${safeMessage}. Falling back to batch mode.` });
-          startFlushLoop();
+          startBatchTranscriber();
         } else if (!sttDisabled) {
           sttDisabled = true;
           send('status', { message: `Transcription stopped (${err.provider}): ${safeMessage}. The selected provider has no batch fallback.` });
@@ -606,8 +649,8 @@ function routeAudio(channel, pcmBuffer) {
     // Streaming mode: send raw PCM directly to the WebSocket
     streamingSTT[channel].sendAudio(pcmBuffer);
   } else {
-    // Batch mode: accumulate in buffers for periodic flush
-    buffers[channel].push(buf);
+    // Batch mode: cut at natural pauses and transcribe one utterance at a time
+    if (batchTranscriber) batchTranscriber.push(channel, buf);
   }
 }
 
@@ -647,7 +690,7 @@ async function setCapturing(active) {
     // Try streaming first, fall back to batch
     const streaming = initStreamingSTT();
     if (!streaming) {
-      startFlushLoop();
+      startBatchTranscriber();
     }
     console.log('[cue] capture started, mode:', streaming ? 'streaming' : 'batch');
     send('capture:state', { active: true, streaming: streamingMode, mode: streaming ? 'streaming' : 'batch' });
@@ -655,9 +698,8 @@ async function setCapturing(active) {
   }
 
   state.capturing = false;
-  stopFlushLoop();
+  stopBatchTranscriber();
   stopStreamingSTT();
-  buffers.you = []; buffers.them = [];
   vad.you.reset(); vad.them.reset();
   ringBuffers.you.clear(); ringBuffers.them.clear();
   const stoppingLocalTranscriber = localWhisperTranscriber;
@@ -684,12 +726,16 @@ async function runFeature(mode, userText) {
   const def = MODES[mode];
   if (!def) return;
   const safeUserText = typeof userText === 'string' ? userText.slice(0, 50_000) : '';
+  state.busy = true;
+  // Words spoken a moment ago may still be on their way to the transcript; wait for
+  // them (briefly) so the answer is about the question that was just asked.
+  if (mode !== 'leetcode') await settleTranscript();
   if (mode === 'say' && !safeUserText && !transcript.some((turn) => turn.channel === 'them' && turn.text)) {
-    send('status', { message: 'Start listening or paste the interviewer’s question first, then choose “What should I say?”' });
+    state.busy = false;
+    send('status', { message: 'No interviewer question has been heard yet. Wait for the question, or paste it, then choose “What should I say?”' });
     send('llm:done', {});
     return;
   }
-  state.busy = true;
   let streamSettled = false; // drop stray tokens from a stream we've already abandoned
   // User-initiated stop. Providers expose no abort signal, so cancelling frees the UI and drops
   // any further tokens; the provider request is simply left to finish unobserved.
@@ -812,21 +858,37 @@ ipcMain.handle('settings:set', (event, patch) => {
   sttDisabled = false;
   return toRendererSettings(store.setSettings(sanitizeRendererSettingsPatch(patch)));
 });
-ipcMain.handle('capture:toggle', (event) => {
-  requireMainSender(event);
-  const targetState = !desiredCaptureState;
-  desiredCaptureState = targetState;
-  if (!targetState && !state.capturing && localWhisperTranscriber) {
-    localWhisperTranscriber.forceStop().catch(() => {});
-  }
-  captureTransition = captureTransition
-    .catch(() => state.capturing)
-    .then(() => setCapturing(targetState));
-  return captureTransition;
-});
 ipcMain.handle('capture:state', (event) => {
   requireMainSender(event);
   return { active: state.capturing };
+});
+// Always-on listening: the renderer asks for capture to be on at launch and whenever a
+// source dropped. Idempotent, unlike capture:toggle.
+ipcMain.handle('capture:ensure', (event) => {
+  requireMainSender(event);
+  desiredCaptureState = true;
+  captureTransition = captureTransition
+    .catch(() => state.capturing)
+    .then(() => setCapturing(true));
+  return captureTransition;
+});
+// PC-audio (loopback) capture goes through getDisplayMedia, which Chromium only allows
+// inside a user gesture. Running the renderer's start function as a gesture lets cue
+// start and restart it with no click. Throttled so a failing device cannot spin.
+const SYSTEM_AUDIO_RETRY_MS = 8000;
+let lastSystemAudioRequestAt = 0;
+function startListeningInRenderer() {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  const now = Date.now();
+  if (now - lastSystemAudioRequestAt < SYSTEM_AUDIO_RETRY_MS) return;
+  lastSystemAudioRequestAt = now;
+  win.webContents
+    .executeJavaScript('window.cueStartListening && window.cueStartListening()', true)
+    .catch((error) => console.log('[cue] start listening failed', error && error.message));
+}
+ipcMain.on('capture:start-listening', (event) => {
+  if (!isTrustedMainSender(event)) return;
+  startListeningInRenderer();
 });
 ipcMain.handle('whisper:models', (event) => {
   requireMainSender(event);
@@ -1281,7 +1343,7 @@ app.on('will-quit', () => {
   chatWheel.stop();
   desiredCaptureState = false;
   state.capturing = false;
-  stopFlushLoop();
+  stopBatchTranscriber();
   stopStreamingSTT();
   // Best effort, deliberately not blocking the quit: the library also removes
   // the instance file from a `process.on('exit')` handler, and a file left

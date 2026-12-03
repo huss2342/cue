@@ -84,16 +84,18 @@ const CATEGORY_PATTERNS = {
 
 function detectCategory(transcript) {
   if (!transcript || !transcript.length) return 'general';
-  // Look at the last 5 "Them" turns — the interviewer's recent questions
+  // The interviewer's latest question decides; older turns (up to 5 back) only matter
+  // when the latest one is a short follow-up with no category of its own. Matching all
+  // five together let one earlier "tell me about a time" label the next several
+  // questions behavioral and pull the candidate's stories into generic answers.
   const recentThem = transcript
-    .filter(t => t.channel === 'them')
+    .filter(t => t.channel === 'them' && t.text)
     .slice(-5)
-    .map(t => t.text)
-    .join(' ');
-  if (!recentThem) return 'general';
-
-  for (const [category, patterns] of Object.entries(CATEGORY_PATTERNS)) {
-    if (patterns.some(re => re.test(recentThem))) return category;
+    .reverse();
+  for (const turn of recentThem) {
+    for (const [category, patterns] of Object.entries(CATEGORY_PATTERNS)) {
+      if (patterns.some(re => re.test(turn.text))) return category;
+    }
   }
   return 'general';
 }
@@ -156,6 +158,18 @@ function buildResumeBlock(resumeText, limit = 2400) {
 // Large on purpose: Gemini-class context makes ~3k tokens cheap, and a clipped
 // brief is exactly what produces confident wrong answers about the demo.
 const PROJECT_BRIEF_LIMIT = 16000;
+
+// The background above is long (the demo project brief alone is ~13K chars), and without
+// this note the model pulled the candidate's projects into every answer, including
+// generic "how does X work" questions.
+const RELEVANCE_NOTE =
+  '=== How to use this background ===\n' +
+  'This background is reference material, not a script. Use it only when the question is about the candidate: ' +
+  'their experience, projects, stories, choices, or the project on the shared screen. ' +
+  'For general questions (how something works, a definition, a comparison, a design exercise, a hypothetical, ' +
+  'small talk), answer the question itself in general terms and do not steer toward the candidate\'s projects. ' +
+  'At most, add one short example from their experience when it is a direct and natural fit. ' +
+  'Never mention a project just to show it off.';
 
 function buildJDBlock(jd, limit = 600) {
   if (!jd || !jd.trim()) return '';
@@ -273,10 +287,10 @@ function buildInterviewContext(settings, mode, transcript) {
   if (!blocks.length) return null;
 
   const tailorNote = hasJD
-    ? '\nTailor every answer to highlight fit with the target role above.'
+    ? '\nWhere it fits naturally, show fit with the target role above.'
     : '';
 
-  return blocks.join('\n\n') + tailorNote;
+  return blocks.join('\n\n') + tailorNote + '\n\n' + RELEVANCE_NOTE;
 }
 
 // ── Legacy compat ─────────────────────────────────────────────────────────────

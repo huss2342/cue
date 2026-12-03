@@ -45,15 +45,23 @@ async function transcribeOpenAI(apiKey, wav, model, baseURL, prompt) {
   return (res.text || '').trim();
 }
 
+// Transcription needs no reasoning: LOW thinking keeps each utterance to a few seconds on
+// Gemini 3 models (MINIMAL is not accepted by every Gemini 3 model). No vocabulary hint:
+// unlike Whisper's prompt, Gemini returned the hint words as the "transcript" of noise.
 async function transcribeGemini(apiKey, wav) {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
+  const model = CURRENT_GEMINI_DEFAULT;
+  const config = /^gemini-3/i.test(model) ? { thinkingConfig: { thinkingLevel: 'LOW' } } : undefined;
+  const instruction = 'Transcribe this audio verbatim in English. Return only the spoken words with no commentary, ' +
+    'labels or timestamps. If the audio is silence, noise, music or unclear, return an empty response.';
   const res = await ai.models.generateContent({
-    model: CURRENT_GEMINI_DEFAULT,
+    model,
     contents: [{ role: 'user', parts: [
-      { text: 'Transcribe this audio verbatim. Return only the spoken words with no commentary. If there is no clear speech, return an empty response.' },
+      { text: instruction },
       { inlineData: { mimeType: 'audio/wav', data: wav.toString('base64') } }
-    ] }]
+    ] }],
+    ...(config ? { config } : {})
   });
   return ((res && res.text) || '').trim();
 }

@@ -96,11 +96,6 @@ html, body {
 .tb-hide:hover { background: rgba(255,255,255,0.08); }
 .tb-hide .chev { width: 14px; height: 14px; display: inline-flex; color: rgba(255,255,255,0.9); }
 .tb-hide.collapsed .chev { transform: rotate(180deg); }
-.tb-stop { width: auto; min-width: 82px; height: 28px; padding: 0 9px; gap: 6px; border-radius: var(--r-8); color: #fff; }
-.listen-icon { display: inline-flex; flex: 0 0 auto; }
-.listen-label { font-size: 12px; font-weight: 650; white-space: nowrap; }
-.tb-stop:hover { background: rgba(255,255,255,0.08); }
-.tb-stop.active { color: #ff6b6b; }
 .tb-quit { width: 28px; height: 28px; border-radius: var(--r-8); color: rgba(255,255,255,0.50); }
 .tb-quit:hover { background: rgba(255,68,68,0.18); color: #ff6b6b; }
 
@@ -947,10 +942,8 @@ button {
 
 .tb-logo,
 .tb-quit { width: 34px; height: 34px; }
-.tb-stop { width: auto; min-width: 96px; height: 34px; padding-inline: 10px 12px; }
 .tb-hide { min-height: 34px; padding-inline: 11px 13px; }
 .tb-quit { color: rgba(255, 255, 255, 0.62); }
-.tb-stop.active { background: rgba(255, 114, 114, 0.12); color: #ff9292; }
 
 #panel-wrap {
   width: min(680px, calc(100vw - 24px));

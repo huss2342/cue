@@ -118,10 +118,20 @@ test('buildInterviewContext: returns null with no settings data', () => {
   assert.equal(buildInterviewContext(empty, 'say', [{ channel: 'them', text: 'Tell me about yourself.' }]), null);
 });
 
-test('buildInterviewContext: JD tailor note included when JD is set', () => {
+test('buildInterviewContext: JD fit note included when JD is set', () => {
   const ctx = buildInterviewContext(fullSettings, 'say', []);
   assert.ok(ctx !== null);
-  assert.ok(ctx.includes('Tailor'), 'should include tailor note when JD is set');
+  assert.ok(ctx.includes('show fit with the target role'), 'should include the role-fit note when JD is set');
+  assert.doesNotMatch(ctx, /Tailor every answer/, 'fit is shown where natural, not forced into every answer');
+});
+
+test('buildInterviewContext: background is reference only, never forced into general questions', () => {
+  const ctx = buildInterviewContext({ ...fullSettings, projectBrief: 'Demo project brief.' }, 'say',
+    [{ channel: 'them', text: 'How does a hash map work?' }]);
+  assert.match(ctx, /=== How to use this background ===/);
+  assert.match(ctx, /answer the question itself in general terms and do not steer toward the candidate's projects/);
+  assert.match(ctx, /Never mention a project just to show it off/);
+  assert.ok(ctx.indexOf('How to use this background') > ctx.indexOf('Demo project brief.'), 'the note comes after the background it governs');
 });
 
 // ── Demo project brief ────────────────────────────────────────────────────────
@@ -155,4 +165,22 @@ test('a long demo project brief is kept far beyond the resume limits', () => {
   const result = buildInterviewContext({ projectBrief: brief }, 'assist', []);
   assert.ok(PROJECT_BRIEF_LIMIT >= 14000);
   assert.match(result, /TAIL_MARKER/);
+});
+
+test('detectCategory: the latest question decides, not an older one', () => {
+  const transcript = [
+    { channel: 'them', text: 'Tell me about a time you led a team under a tight deadline.' },
+    { channel: 'you', text: 'At HackWashU I led a three-person team.' },
+    { channel: 'them', text: 'Okay, switching gears. How does a hash map handle collisions?' },
+  ];
+  assert.equal(detectCategory(transcript), 'technical');
+});
+
+test('detectCategory: a short follow-up keeps the category of the question before it', () => {
+  const transcript = [
+    { channel: 'them', text: 'Tell me about a time you disagreed with your manager.' },
+    { channel: 'you', text: 'Sure.' },
+    { channel: 'them', text: 'And then what?' },
+  ];
+  assert.equal(detectCategory(transcript), 'behavioral');
 });

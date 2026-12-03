@@ -139,3 +139,19 @@ test('the user\'s own AI rules still come after the built-in voice rules', () =>
   const { HUMAN_VOICE_RULES } = require('../src/prompts');
   assert.ok(system.indexOf('Always mention Python first.') > system.indexOf(HUMAN_VOICE_RULES));
 });
+
+test('assist puts the interviewer\'s latest question first and tells the model to answer it', () => {
+  const text = MODES.assist.build({ transcript: [
+    { channel: 'them', text: 'Tell me about yourself.' },
+    { channel: 'you', text: 'Sure, I am a software engineer.' },
+    { channel: 'them', text: 'How does a load balancer decide where to send traffic?' },
+  ], userText: '' });
+  assert.match(text, /^Latest thing the interviewer said:\nHow does a load balancer decide where to send traffic\?/);
+  assert.match(text, /otherwise answer the interviewer's latest question/);
+  assert.match(MODES.assist.buildSystem('', ''), /If the interviewer just asked a question, answer that question/);
+});
+
+test('technical answers stay general instead of steering to the candidate\'s projects', () => {
+  assert.match(MODES.say.buildSystem('', ''), /Do not bring in your own projects unless the question asks about your experience/);
+  assert.match(MODES.assist.buildSystem('', ''), /do not bring in the candidate's own projects unless asked/);
+});

@@ -10,16 +10,32 @@ const styles = fs.readFileSync(path.join(root, 'renderer', 'styles.css'), 'utf8'
 const preload = fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 
-test('top bar explains listening instead of showing an unlabeled square', () => {
-  assert.match(html, /class="listen-label">Listen</);
-  assert.match(renderer, /label\.textContent = active \? 'Stop listening' : 'Listen'/);
-  assert.match(renderer, /aria-label['"], active \? 'Stop listening' : 'Start listening'/);
+test('listening is always on: no Listen button, started by main as a user gesture', () => {
+  assert.doesNotMatch(html, /id="stop-btn"|listen-label|Start listening/);
+  assert.doesNotMatch(renderer, /#stop-btn|\.listen-icon|captureToggle/);
+  assert.match(html, /always listening to your mic and your PC's audio/);
+  assert.match(renderer, /window\.cueStartListening = async/);
+  assert.match(renderer, /cue\.startListening\(\)/);
+  assert.match(preload, /captureEnsure: .*capture:ensure/);
+  assert.match(preload, /startListening: .*capture:start-listening/);
+  assert.match(main, /executeJavaScript\('window\.cueStartListening && window\.cueStartListening\(\)', true\)/);
+  assert.match(main, /autoplayPolicy: 'no-user-gesture-required'/);
+  assert.match(main, /backgroundThrottling: false/);
+});
+
+test('a mic or PC-audio source that drops is reconnected without user action', () => {
+  assert.match(renderer, /function listeningWatchdog\(\)/);
+  assert.match(renderer, /setInterval\(listeningWatchdog, 2500\)/);
+  assert.match(renderer, /addEventListener\('devicechange'/);
+  assert.match(renderer, /lastPcmAt\.mic = Date\.now\(\)/);
+  assert.match(renderer, /lastPcmAt\.system = Date\.now\(\)/);
+  assert.doesNotMatch(renderer, /Start listening again and reselect system audio/);
+  assert.match(main, /SYSTEM_AUDIO_RETRY_MS/);
 });
 
 test('primary actions explain when to use reply drafting versus Assist', () => {
   assert.match(html, /Reply to the latest question/);
   assert.match(html, /Help with screen \+ conversation/);
-  assert.match(html, /Listen<\/strong> captures the conversation/);
 });
 
 test('move and resize use explicit trusted gestures rather than mouse passthrough', () => {

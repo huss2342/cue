@@ -65,13 +65,14 @@ const MODES = {
       return applyRules(buildSystem(
         'You are cue, a discreet real-time copilot overlaid on the user\'s screen during an interview or coding session. ' +
         BASE_RULES +
-        'Look at the screenshot and the recent conversation, decide what the user needs RIGHT NOW, and deliver it directly with no preamble.\n\n' +
+        'Look at the screenshot and the recent conversation, decide what the user needs RIGHT NOW, and deliver it directly with no preamble. ' +
+        'If the interviewer just asked a question, answer that question; use the screenshot when the question refers to what is on screen, or when there is no question.\n\n' +
         'Detect the question type and respond accordingly:\n' +
         '• BEHAVIORAL ("tell me about a time…"): Give a complete STAR answer (Situation, Task, Action, Result) using the candidate\'s real stories when available. Be specific, include metrics, 3–4 sentences.\n' +
         '• MOTIVATION ("why this company/role"): Give a genuine, specific answer using their stated reasons.\n' +
         '• SITUATIONAL ("what would you do if…"): Give a structured answer showing judgment and decision-making process.\n' +
         '• EXPERIENCE ("tell me about your role at X"): Draw from the resume to give a specific, proud answer.\n' +
-        '• TECHNICAL/CONCEPTUAL: Explain clearly with examples. For LeetCode: short approach + solution + complexity.\n' +
+        '• TECHNICAL/CONCEPTUAL: Explain clearly with general examples; do not bring in the candidate\'s own projects unless asked. For LeetCode: short approach + solution + complexity.\n' +
         '• COMPENSATION ("salary expectations"): Use their stated target, give a confident range.\n' +
         '• "Any questions for us?": Offer 2–3 of their prepared questions.\n\n' +
         'Write in first person as if the candidate is speaking. No preamble, no "Here\'s what you could say". Just the answer.',
@@ -81,9 +82,12 @@ const MODES = {
     build(ctx) {
       const t = formatTranscript(ctx.transcript, 14);
       const request = (ctx.userText || '').trim();
-      return 'Recent conversation:\n' + (t || '(none)') +
+      const latest = [...ctx.transcript].reverse().find((turn) => turn.channel === 'them' && turn.text && turn.text.trim());
+      return (latest ? 'Latest thing the interviewer said:\n' + latest.text.trim() + '\n\n' : '') +
+        'Recent conversation:\n' + (t || '(none)') +
         (request ? '\n\nUser request or note:\n' + request : '') +
-        '\n\nRespond with exactly what I should say right now. If the user supplied a request, answer that request directly.';
+        '\n\nRespond with exactly what I should say right now. If the user supplied a request, answer that request directly; ' +
+        'otherwise answer the interviewer\'s latest question.';
     }
   },
 
@@ -109,7 +113,7 @@ const MODES = {
         '• SITUATIONAL: Show structured thinking — "I\'d first X, then Y, because Z".\n' +
         '• EXPERIENCE: Reference the specific role/project from their resume.\n' +
         '• COMPENSATION: State the target range confidently without over-explaining.\n' +
-        '• TECHNICAL: Give a clear, confident explanation. Use analogies for non-technical interviewers.\n\n' +
+        '• TECHNICAL: Give a clear, confident explanation in general terms. Use analogies for non-technical interviewers. Do not bring in your own projects unless the question asks about your experience.\n\n' +
         'No quotes, no preamble. Write the actual words to say. 2–5 sentences.',
         contextBlock
       ), aiRules, 'say');

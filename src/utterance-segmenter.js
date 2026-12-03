@@ -34,6 +34,7 @@ class UtteranceSegmenter {
     this.collecting = false;
     this.startedDuringPush = false;
     this.endedDuringPush = false;
+    this.pendingFrameBytes = Buffer.alloc(0);
 
     this.vad = new AdaptiveVAD({
       sampleRate,
@@ -50,21 +51,59 @@ class UtteranceSegmenter {
       throw new Error('PCM chunks must contain complete 16-bit samples.');
     }
 
+    // Work one VAD frame (30 ms) at a time. A capture chunk is ~256 ms, long enough for
+    // one utterance to end and the next to start inside it. Handled per chunk, the new
+    // start wiped the finished sentence and the end then closed the new one, so the
+    // speech on both sides of a short pause was lost.
+    const frameBytes = this.vad.frameSize * PCM_BYTES_PER_SAMPLE;
+    const pending = this.pendingFrameBytes.length ? Buffer.concat([this.pendingFrameBytes, chunk]) : chunk;
+    let offset = 0;
+    while (offset + frameBytes <= pending.length) {
+      this._pushFrame(pending.subarray(offset, offset + frameBytes));
+      offset += frameBytes;
+    }
+    this.pendingFrameBytes = Buffer.from(pending.subarray(offset));
+  }
+
+  _pushFrame(frame) {
     this.startedDuringPush = false;
     this.endedDuringPush = false;
     const wasCollecting = this.collecting;
 
-    if (!wasCollecting) this.ringBuffer.write(chunk);
-    this.vad.processChunk(chunk);
+    if (!wasCollecting) this.ringBuffer.write(frame);
+    this.vad.processChunk(frame);
 
-    // A chunk that triggered speech start is already present in the pre-roll.
-    if (wasCollecting) this._appendChunk(chunk);
-    if (this.endedDuringPush) this._finalizeUtterance();
+    // A frame that triggered speech start is already present in the pre-roll.
+    if (wasCollecting) this._appendChunk(Buffer.from(frame));
+    if (this.endedDuringPush) {
+      this._finalizeUtterance();
+    } else if (this.collecting && this.vad.state === 'silence') {
+      // The VAD gave up on a blip too short to count as speech: drop it rather than
+      // collecting silence until the next utterance.
+      this._discardUtterance();
+    }
   }
 
   stop() {
-    if (this.collecting) this._finalizeUtterance();
+    if (this.collecting) {
+      this._takePendingFrameBytes();
+      this._finalizeUtterance();
+    }
     this.reset();
+  }
+
+  /**
+   * Emits the speech collected so far without ending the utterance, so a caller that
+   * needs the words now (the user pressed "what should I say?") gets them while the
+   * speaker keeps talking. Collection continues with the next chunk.
+   */
+  flush() {
+    if (!this.collecting) return;
+    this._takePendingFrameBytes();
+    if (this.utteranceBytes < this.minimumBytes) return;
+    this._emit(Buffer.concat(this.utteranceChunks, this.utteranceBytes));
+    this.utteranceChunks = [];
+    this.utteranceBytes = 0;
   }
 
   reset() {
@@ -73,8 +112,24 @@ class UtteranceSegmenter {
     this.endedDuringPush = false;
     this.utteranceChunks = [];
     this.utteranceBytes = 0;
+    this.pendingFrameBytes = Buffer.alloc(0);
     this.ringBuffer.clear();
     this.vad.reset();
+  }
+
+  // Bytes shorter than one VAD frame wait for the next push; when the utterance is cut
+  // now, they belong to it.
+  _takePendingFrameBytes() {
+    if (!this.pendingFrameBytes.length) return;
+    this._appendChunk(this.pendingFrameBytes);
+    this.pendingFrameBytes = Buffer.alloc(0);
+  }
+
+  _discardUtterance() {
+    this.collecting = false;
+    this.utteranceChunks = [];
+    this.utteranceBytes = 0;
+    this.ringBuffer.clear();
   }
 
   _beginUtterance() {

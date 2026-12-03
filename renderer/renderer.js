@@ -9,7 +9,6 @@
   // ---- paint icons -------------------------------------------------------
   $('#logo-btn').innerHTML = icon('logo', { size: 18 });
   $('.tb-hide .chev').innerHTML = icon('chevron-down', { size: 14 });
-  $('.listen-icon').innerHTML = icon('mic', { size: 15 });
   $('#quit-btn').innerHTML = icon('x', { size: 14 });
   document.querySelector('.act[data-mode="assist"] .ic').innerHTML = icon('sparkles', { size: 16 });
   document.querySelector('.act[data-mode="say"] .ic').innerHTML = icon('wand-sparkles', { size: 16 });
@@ -43,17 +42,6 @@
   let interviewerTurnCount = 0;
 
   const messages = $('#messages');
-
-  function updateListeningControl(active) {
-    const button = $('#stop-btn');
-    const label = button.querySelector('.listen-label');
-    const glyph = button.querySelector('.listen-icon');
-    button.classList.toggle('active', !!active);
-    button.setAttribute('aria-pressed', String(!!active));
-    button.setAttribute('aria-label', active ? 'Stop listening' : 'Start listening');
-    if (label) label.textContent = active ? 'Stop listening' : 'Listen';
-    if (glyph) glyph.innerHTML = icon(active ? 'stop-square' : 'mic', { size: 15 });
-  }
 
   function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
@@ -632,10 +620,10 @@
       runMode('answerThis', text);
       return;
     }
-    if (!interviewerTurnCount) {
-      showToast(captureActive
-        ? 'Listening — wait for the question, or paste it here'
-        : 'Start listening or paste the interviewer’s question first', 2800);
+    // While listening, the question may still be on its way to the transcript: main
+    // waits for it before answering, so only stop here when nothing is being heard.
+    if (!interviewerTurnCount && !captureActive) {
+      showToast('cue is starting to listen. Wait for the question, or paste it here', 2800);
       input.focus();
       return;
     }
@@ -809,18 +797,56 @@
     onConfirm: prepareToQuit
   });
 
-  // Stop = start/stop listening. Kick off system-audio capture straight from the click so
-  // the user-gesture is fresh for getDisplayMedia (loopback capture needs it).
-  $('#stop-btn').addEventListener('click', async () => {
-    const turningOn = !$('#stop-btn').classList.contains('active');
-    if (turningOn) {
-      // startSystemAudio may fail (user cancels, no permission) — that's OK,
-      // mic will still work and capture will toggle regardless
-      try { await startSystemAudio(); } catch (_) { /* handled inside startSystemAudio */ }
+  // ---- always-on listening ----
+  // cue listens to the microphone and the PC's audio from launch; there is no Listen
+  // button. main.js runs this as a user gesture (getDisplayMedia loopback needs one),
+  // at startup and whenever the PC-audio source has dropped.
+  window.cueStartListening = async () => {
+    try { await cue.captureEnsure(); } catch (_) { /* reported by main */ }
+    try { await startSystemAudio(); } catch (_) { /* handled inside startSystemAudio */ }
+    if (captureActive) startMic();
+  };
+
+  // A source can stop without an error: a headset is unplugged, the default device
+  // changes, or Windows hands the device to another app. Each source reports when it
+  // last delivered audio (it delivers silence too, ~4 times a second); a source that has
+  // gone quiet for 5 s, or is missing, is restarted.
+  const SOURCE_STALE_MS = 5000;
+  const MIC_RETRY_MS = 8000;
+  const lastPcmAt = { mic: 0, system: 0 };
+  let nextMicTryAt = 0;
+  function listeningWatchdog() {
+    if (!captureActive) return;
+    const now = Date.now();
+    if (micStream && now - lastPcmAt.mic > SOURCE_STALE_MS) {
+      cue.log('mic delivered no audio for 5 s; restarting it');
+      stopMic();
     }
-    const active = await cue.captureToggle();
-    if (turningOn && !active) stopSystemAudio();
-  });
+    if (!micStream && !micStartAttempt && now >= nextMicTryAt) {
+      nextMicTryAt = now + MIC_RETRY_MS;
+      void startMic();
+    }
+    if (sysStream && now - lastPcmAt.system > SOURCE_STALE_MS) {
+      cue.log('PC audio delivered nothing for 5 s; restarting it');
+      stopSystemAudio();
+    }
+    if (!sysStream && !sysStarting) cue.startListening(); // main throttles retries
+  }
+  setInterval(listeningWatchdog, 2500);
+  let deviceChangeTimer = null;
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      clearTimeout(deviceChangeTimer);
+      deviceChangeTimer = setTimeout(() => {
+        if (!captureActive) return;
+        cue.log('audio devices changed; reconnecting mic and PC audio to the current defaults');
+        stopMic();
+        stopSystemAudio();
+        nextMicTryAt = 0;
+        listeningWatchdog();
+      }, 1500);
+    });
+  }
 
   // Transcript toggle removed — sidebar now auto-opens with listening
 
@@ -945,6 +971,7 @@
         const source = attempt.context.createMediaStreamSource(attempt.stream);
         attempt.processor = new AudioWorkletNode(attempt.context, 'cue-audio-processor');
         attempt.processor.port.onmessage = (e) => {
+          lastPcmAt.mic = Date.now();
           cue.micPcm(e.data);
         };
         source.connect(attempt.processor);
@@ -959,6 +986,7 @@
         const sink = attempt.context.createGain(); sink.gain.value = 0;
         micNode.connect(micProc); micProc.connect(sink); sink.connect(attempt.context.destination);
         micProc.onaudioprocess = (e) => {
+          lastPcmAt.mic = Date.now();
           const f = e.inputBuffer.getChannelData(0);
           const out = new Int16Array(f.length);
           for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
@@ -967,6 +995,14 @@
         attempt.processor = { _legacy: true, proc: micProc, node: micNode, sink };
       }
       if (attempt.cancelled || !captureActive) return;
+      if (attempt.context.state === 'suspended') attempt.context.resume().catch(() => {});
+      const liveStream = attempt.stream;
+      track.addEventListener('ended', () => {
+        if (micStream !== liveStream) return;
+        cue.log('mic track ended; the watchdog will reconnect it');
+        stopMic();
+      }, { once: true });
+      lastPcmAt.mic = Date.now();
       micStream = attempt.stream;
       audioCtx = attempt.context;
       micWorklet = attempt.processor;
@@ -1018,9 +1054,10 @@
 
   // ---- capture: system/meeting audio (getDisplayMedia loopback, in cue's process) ----
   let sysStream = null, sysCtx = null, sysWorklet = null, sysStarting = false;
+  let systemAudioErrorShown = false;
   async function startSystemAudio() {
-    // Called both from the stop-btn click (fresh user gesture for getDisplayMedia) and from the
-    // capture:state handler. getDisplayMedia is async, so `if (sysStream) return` alone loses the
+    // Called from window.cueStartListening, which main runs as a user gesture (getDisplayMedia
+    // needs one), at launch and when the watchdog finds the PC-audio source gone. getDisplayMedia is async, so `if (sysStream) return` alone loses the
     // race and can open a second loopback stream that is then orphaned.
     if (sysStream || sysStarting) return;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
@@ -1047,13 +1084,16 @@
       for (const track of tracks) {
         track.addEventListener('ended', () => {
           if (sysStream === stream) {
-            showStatus('Meeting audio stopped. Start listening again and reselect system audio.');
+            cue.log('PC audio track ended; the watchdog will reconnect it');
             stopSystemAudio();
           }
         }, { once: true });
       }
       sysStream = stream;
+      systemAudioErrorShown = false;
       sysCtx = new AudioContext({ sampleRate: 16000 });
+      if (sysCtx.state === 'suspended') sysCtx.resume().catch(() => {});
+      lastPcmAt.system = Date.now();
 
       // Use AudioWorklet for system audio too
       try {
@@ -1061,6 +1101,7 @@
         const source = sysCtx.createMediaStreamSource(new MediaStream(tracks));
         sysWorklet = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
         sysWorklet.port.onmessage = (e) => {
+          lastPcmAt.system = Date.now();
           cue.systemPcm(e.data);
         };
         source.connect(sysWorklet);
@@ -1073,6 +1114,7 @@
         const sink = sysCtx.createGain(); sink.gain.value = 0;
         sysNode.connect(sysProc); sysProc.connect(sink); sink.connect(sysCtx.destination);
         sysProc.onaudioprocess = (e) => {
+          lastPcmAt.system = Date.now();
           const f = e.inputBuffer.getChannelData(0);
           const out = new Int16Array(f.length);
           for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
@@ -1082,8 +1124,15 @@
       }
     } catch (err) {
       const message = err && err.message ? err.message : String(err);
-      cue.log('system audio error: ' + message);
-      showStatus('Meeting audio could not be started. Grant screen/audio access to cue and try again.');
+      cue.log('system audio error: ' + (err && err.name ? err.name + ': ' : '') + message);
+      // The watchdog retries every few seconds; say what is wrong once, not on every retry.
+      if (!systemAudioErrorShown) {
+        systemAudioErrorShown = true;
+        const deviceFailed = err && err.name === 'NotReadableError';
+        showStatus(deviceFailed && isWindows
+          ? 'cue can’t capture your PC’s audio from the current output device. This happens when it is set to 5.1 or 7.1 surround: set it to Stereo (Control Panel → Sound → your device → Configure → Stereo). Your mic still works; cue keeps retrying.'
+          : 'cue couldn’t start capturing your PC’s audio. Your mic still works; cue keeps retrying.');
+      }
     } finally {
       sysStarting = false;
     }
@@ -1268,7 +1317,6 @@
   cue.on('capture:state', ({ active, streaming, mode }) => {
     captureActive = !!active;
     setLiveDotState(active ? 'idle' : 'off');
-    updateListeningControl(active);
     // FIX #4: Add .listening class to composer when capture is active
     composer.classList.toggle('listening', active);
     // Update history button to show active state when listening
@@ -2514,7 +2562,8 @@
     const st = await cue.captureState();
     captureActive = !!st.active;
     $('#live-dot').classList.toggle('off', !st.active);
-    updateListeningControl(st.active);
+    // Always-on listening: main starts mic + PC audio as a user gesture.
+    cue.startListening();
     if (!settings.onboarded) showOnboard();
   })();
 })();

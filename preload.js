@@ -13,11 +13,9 @@ contextBridge.exposeInMainWorld('cue', {
   platformInfo: () => ipcRenderer.invoke('platform:info'),
   ask: (payload) => ipcRenderer.send('ask', payload),
   askCancel: () => ipcRenderer.send('ask:cancel'),
-  captureToggle: () => ipcRenderer.invoke('capture:toggle').catch((err) => {
-    console.error('[cue] captureToggle error', err);
-    return false;
-  }),
   captureState: () => ipcRenderer.invoke('capture:state'),
+  captureEnsure: () => ipcRenderer.invoke('capture:ensure'),
+  startListening: () => ipcRenderer.send('capture:start-listening'),
   micPcm: (arrayBuffer) => ipcRenderer.send('mic:pcm', arrayBuffer),
   systemPcm: (arrayBuffer) => ipcRenderer.send('system:pcm', arrayBuffer),
   windowGesture: (payload) => ipcRenderer.send('window:gesture', payload),
