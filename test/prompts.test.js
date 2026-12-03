@@ -121,3 +121,21 @@ test('words-to-say modes are plain text so stray backticks are dropped before di
   assert.ok(!MODES.leetcode.plainText);
   assert.ok(!MODES.assist.plainText);
 });
+
+test('non-coding modes ask for a human speaking voice; leetcode stays strict', () => {
+  const { HUMAN_VOICE_RULES } = require('../src/prompts');
+  assert.match(HUMAN_VOICE_RULES, /Use contractions/);
+  assert.match(HUMAN_VOICE_RULES, /Do not use em dashes/);
+  assert.match(HUMAN_VOICE_RULES, /Do not add fake personality/);
+  for (const [name, mode] of Object.entries(MODES)) {
+    const system = mode.buildSystem('', '');
+    if (name === 'leetcode') assert.ok(!system.includes(HUMAN_VOICE_RULES));
+    else assert.ok(system.includes(HUMAN_VOICE_RULES), `${name} must include the human voice rules`);
+  }
+});
+
+test('the user\'s own AI rules still come after the built-in voice rules', () => {
+  const system = MODES.say.buildSystem('', 'Always mention Python first.');
+  const { HUMAN_VOICE_RULES } = require('../src/prompts');
+  assert.ok(system.indexOf('Always mention Python first.') > system.indexOf(HUMAN_VOICE_RULES));
+});

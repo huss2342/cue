@@ -20,9 +20,26 @@ const SPOKEN_RESPONSE_RULES =
   'settings and other technical terms as ordinary words in the sentence. The only exception is when the user ' +
   'explicitly asks for code or a coding problem is the question; then put only the code itself in one fenced code block.';
 
+// A short spoken-English digest of the "avoid AI writing" pattern catalog
+// (github.com/conorbronsdon/avoid-ai-writing, MIT). The full catalog is ~200 KB,
+// far too long to send with every live answer, so only the tells that show up in
+// spoken interview answers are kept here.
+const HUMAN_VOICE_RULES =
+  'Sound like a person talking, not like AI-written text. ' +
+  'Use contractions (I\'m, it\'s, we\'d) and plain everyday words: say "use", not "leverage" or "utilize". ' +
+  'Avoid delve, robust, seamless, comprehensive, cutting-edge, pivotal, landscape, realm, tapestry, showcase, ' +
+  'deep dive, game-changer, synergy, holistic, impactful, actionable, meticulous, "best practices" and "at its core". ' +
+  'Do not use em dashes; use a comma or start a new sentence. ' +
+  'Skip the stock moves: no "Great question", no "It\'s not X, it\'s Y" reversals, no "Moreover", "Furthermore", ' +
+  '"Additionally" or "That said", no "It\'s worth noting", no hollow intensifiers (truly, genuinely, incredibly), ' +
+  'no stacked hedges ("could potentially"), no lists of three added for rhythm, no inflated significance, ' +
+  'and no closing summary or moral at the end. ' +
+  'Let sentence length vary the way speech does; starting a sentence with "And", "But" or "So" is fine. ' +
+  'Do not add fake personality, opinions or made-up details to sound human. Stay with the real facts.';
+
 function buildSystem(base, contextBlock) {
   const prompt = contextBlock ? contextBlock + '\n\n' + base : base;
-  return prompt + '\n\n' + SPOKEN_RESPONSE_RULES;
+  return prompt + '\n\n' + SPOKEN_RESPONSE_RULES + '\n\n' + HUMAN_VOICE_RULES;
 }
 
 // Apply AI rules to a system prompt if the mode wants them. LeetCode returns
@@ -216,4 +233,4 @@ const MODES = {
   }
 };
 
-module.exports = { MODES, formatTranscript };
+module.exports = { MODES, formatTranscript, HUMAN_VOICE_RULES };
