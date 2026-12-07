@@ -1543,6 +1543,11 @@
       sttState = 'streaming';
       const label = document.getElementById('stt-status');
       if (label) { label.textContent = sttState; label.className = 'stt-status stt-streaming'; }
+    } else if (status === 'batch') {
+      // Live transcription fell back to sentence-by-sentence: still listening, not an error.
+      sttState = 'batch';
+      const label = document.getElementById('stt-status');
+      if (label) { label.textContent = sttState; label.className = 'stt-status stt-batch'; }
     }
   });
   cue.on('vad:state', ({ channel, speaking }) => {

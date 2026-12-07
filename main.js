@@ -470,6 +470,8 @@ const TRANSCRIPT_SETTLE_MS = 4000;
 // whole sentences for them. (Utterances include ~300 ms of lead-in, so "yes" still passes.)
 const STT_MIN_UTTERANCE_BYTES = 16000 * 2 * 0.5;
 const STREAMING_SETTLE_MS = 1500;
+const STREAMING_RETRY_MS = 30000;
+let streamingRetryTimer = null;
 let batchTranscriber = null;
 let sttPausedUntil = 0;
 let lastSttNoticeAt = 0;
@@ -597,13 +599,22 @@ function initStreamingSTT() {
         send('stt:interim', { channel: ch, text });
       },
       onError: (err) => {
+        if (!streamingMode) return; // the other channel already handled this failure
         const safeMessage = safeErrorMessage(err, { secrets: Object.values(settings.apiKeys || {}) });
         console.log('[streaming-stt] error', err.provider, safeMessage);
         const batchFallbackAvailable = createSTT(settings).available;
         stopStreamingSTT(); // close WebSockets and clear keep-alive intervals
         if (batchFallbackAvailable) {
-          send('status', { message: `Streaming transcription (${err.provider}) error: ${safeMessage}. Falling back to batch mode.` });
+          // A rejected key or model will not fix itself; anything else (network, server
+          // trouble) is retried, so live transcription comes back on its own.
+          const retry = !err.fatal;
+          send('status', {
+            message: `Live transcription (${err.provider}) stopped: ${safeMessage}. cue keeps transcribing sentence by sentence` +
+              (retry ? ` and retries live mode in ${Math.round(STREAMING_RETRY_MS / 1000)} s.` : '.')
+          });
+          send('stt:status', { channel: 'all', status: 'batch' });
           startBatchTranscriber();
+          if (retry) scheduleStreamingRetry();
         } else if (!sttDisabled) {
           sttDisabled = true;
           send('status', { message: `Transcription stopped (${err.provider}): ${safeMessage}. The selected provider has no batch fallback.` });
@@ -626,6 +637,24 @@ function initStreamingSTT() {
   });
 
   return streamingMode;
+}
+
+// After live transcription fell back to batch, try live again a little later.
+function scheduleStreamingRetry() {
+  if (streamingRetryTimer) return;
+  streamingRetryTimer = setTimeout(() => {
+    streamingRetryTimer = null;
+    if (!state.capturing || streamingMode || localWhisperTranscriber || sttDisabled) return;
+    if (initStreamingSTT()) {
+      console.log('[streaming-stt] retrying live transcription');
+      stopBatchTranscriber();
+    }
+  }, STREAMING_RETRY_MS);
+}
+
+function cancelStreamingRetry() {
+  clearTimeout(streamingRetryTimer);
+  streamingRetryTimer = null;
 }
 
 function stopStreamingSTT() {
@@ -706,6 +735,7 @@ async function setCapturing(active) {
   }
 
   state.capturing = false;
+  cancelStreamingRetry();
   stopBatchTranscriber();
   stopStreamingSTT();
   vad.you.reset(); vad.them.reset();
@@ -1351,6 +1381,7 @@ app.on('will-quit', () => {
   chatWheel.stop();
   desiredCaptureState = false;
   state.capturing = false;
+  cancelStreamingRetry();
   stopBatchTranscriber();
   stopStreamingSTT();
   // Best effort, deliberately not blocking the quit: the library also removes

@@ -88,3 +88,15 @@ test('live words are sent in 100 ms chunks and an empty interim clears the previ
   const handler = renderer.slice(renderer.indexOf("cue.on('stt:interim'"), renderer.indexOf("cue.on('stt:final'"));
   assert.match(handler, /if \(!text\) \{/);
 });
+
+test('when live transcription drops, cue keeps listening in batch, says so, and retries live mode', () => {
+  const handler = main.slice(main.indexOf('onError: (err) => {'), main.indexOf('onStatusChange: (ch, status)'));
+  assert.match(handler, /if \(!streamingMode\) return;/);
+  assert.match(handler, /send\('stt:status', \{ channel: 'all', status: 'batch' \}\);/);
+  assert.match(handler, /if \(retry\) scheduleStreamingRetry\(\);/);
+  assert.match(handler, /const retry = !err\.fatal;/);
+  assert.match(main, /function scheduleStreamingRetry\(\)[\s\S]*?if \(initStreamingSTT\(\)\) \{[\s\S]*?stopBatchTranscriber\(\);/);
+  assert.match(main, /cancelStreamingRetry\(\);\s+stopBatchTranscriber\(\);/);
+  const sttStatus = renderer.slice(renderer.indexOf("cue.on('stt:status'"), renderer.indexOf("cue.on('vad:state'"));
+  assert.match(sttStatus, /status === 'batch'/);
+});

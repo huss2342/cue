@@ -39,8 +39,13 @@ const DEFAULT_TIMINGS = Object.freeze({
 // Audio kept while (re)connecting, so nothing said during a reconnect is lost.
 const MAX_PENDING_BYTES = 16000 * 2 * 10;
 const MAX_FAILED_CONNECTS = 5;
-// Closes that a reconnect cannot fix: bad key, unknown model, no access, bad setup, quota.
-const FATAL_CLOSE = /api.?key|not.?found|permission|unauthori[sz]ed|forbidden|billing|not supported|unsupported|invalid argument|quota|resource.?exhausted/i;
+// Google rejects a bad key with close code 1007 and an unknown model with 1008, each with a
+// reason. Those cannot be fixed by reconnecting. Other server reasons below (no access,
+// billing, quota) stop live mode too, but only as the server's close reason: local socket
+// errors such as "getaddrinfo ENOTFOUND" (no network) are always retried.
+const FATAL_CLOSE_CODES = new Set([1007, 1008]);
+const FATAL_REASON = /api.?key|permission|unauthori[sz]ed|forbidden|billing|quota|resource.?exhausted/i;
+const RETRY_LATER_REASON = /quota|resource.?exhausted/i;
 
 class GeminiLiveSTT {
   constructor(apiKey, options = {}) {
@@ -261,13 +266,17 @@ class GeminiLiveSTT {
     this._active = null;
     this.onStatusChange('disconnected');
 
-    const why = String(reason || session.error || '').trim();
-    const fatal = code === 1007 || code === 1008 || FATAL_CLOSE.test(why);
-    if (fatal || this._failedConnects >= MAX_FAILED_CONNECTS) {
+    const serverReason = String(reason || '').trim();
+    const stop = FATAL_CLOSE_CODES.has(code) || FATAL_REASON.test(serverReason);
+    if (stop || this._failedConnects >= MAX_FAILED_CONNECTS) {
       this._closed = true;
       this._pending = [];
       this._pendingBytes = 0;
-      this.onError({ provider: 'gemini-live', message: why || `Gemini Live closed the connection (${code})`, status: code || null });
+      const why = serverReason || session.error || `Gemini Live closed the connection (${code})`;
+      // fatal: the key or model was rejected, so retrying later would fail the same way.
+      // Quota and network trouble pass, so the caller may retry live mode later.
+      const fatal = stop && !RETRY_LATER_REASON.test(serverReason);
+      this.onError({ provider: 'gemini-live', message: why, status: code || null, fatal });
       return;
     }
     // A healthy session that ended (time limit, server restart) is replaced at once;

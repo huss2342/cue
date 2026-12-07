@@ -152,8 +152,47 @@ test('a rejected key or model stops streaming with one error instead of retrying
   assert.equal(events.errors.length, 1);
   assert.equal(events.errors[0].provider, 'gemini-live');
   assert.match(events.errors[0].message, /API key not valid/);
+  assert.equal(events.errors[0].fatal, true);
   stt.sendAudio(pcm(1)); // ignored once stopped
   assert.equal(sockets.length, 1);
+});
+
+test('Google rejecting the key (1007) or the model (1008) is fatal', async () => {
+  for (const [code, reason] of [[1007, 'API key not valid. Please pass a valid API key.'], [1008, 'models/x is not found for API version v1beta']]) {
+    const { stt, sockets, events } = makeStt();
+    stt.connect();
+    sockets[0].open();
+    sockets[0].serverClose(code, reason);
+    await tick(20);
+    assert.equal(sockets.length, 1);
+    assert.equal(events.errors.length, 1);
+    assert.equal(events.errors[0].fatal, true);
+    assert.equal(events.errors[0].status, code);
+  }
+});
+
+test('no network ("getaddrinfo ENOTFOUND") is retried, never treated as a rejected key or model', async () => {
+  const { stt, sockets, events } = makeStt({ timings: { retryDelayMs: 1 } });
+  stt.connect();
+  sockets[0].emit('error', new Error('getaddrinfo ENOTFOUND generativelanguage.googleapis.com'));
+  sockets[0].serverClose(1006, '');
+  await tick(20);
+  assert.equal(events.errors.length, 0);
+  assert.equal(sockets.length, 2);
+  sockets[1].connect();
+  assert.deepEqual(events.statuses, ['disconnected', 'connected']);
+  stt.disconnect();
+});
+
+test('a quota close stops live mode but is not fatal, so cue can retry later', async () => {
+  const { stt, sockets, events } = makeStt();
+  stt.connect();
+  sockets[0].connect();
+  sockets[0].serverClose(1011, 'RESOURCE_EXHAUSTED: You exceeded your current quota.');
+  await tick(20);
+  assert.equal(sockets.length, 1);
+  assert.equal(events.errors.length, 1);
+  assert.equal(events.errors[0].fatal, false);
 });
 
 test('gives up after repeated failed connections so cue can fall back to batch', async () => {
@@ -165,6 +204,7 @@ test('gives up after repeated failed connections so cue can fall back to batch',
   }
   assert.equal(sockets.length, 5);
   assert.equal(events.errors.length, 1);
+  assert.equal(events.errors[0].fatal, false);
 });
 
 test('replaces a long session at a pause, before the 10 minute limit', async () => {
