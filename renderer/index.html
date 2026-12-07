@@ -60,6 +60,21 @@
               <button type="button" class="act act-compact" data-mode="recap"><span class="ic" aria-hidden="true"></span><span>Recap</span></button>
             </div>
 
+            <!-- What cue hears right now: each source's state and the words as they are heard -->
+            <div id="live-strip" class="live-strip off" role="region" aria-label="What cue hears right now">
+              <div class="live-head">
+                <span class="live-pulse" aria-hidden="true"></span>
+                <span class="live-title">Not listening</span>
+                <span class="live-sources">
+                  <span class="live-src" data-src="mic"><span class="lvl" aria-hidden="true"></span><span class="src-label">Mic</span></span>
+                  <span class="live-src" data-src="system"><span class="lvl" aria-hidden="true"></span><span class="src-label">PC audio</span></span>
+                </span>
+              </div>
+              <div id="live-lines" class="live-lines" aria-live="off">
+                <div class="live-empty">Words appear here as soon as they are heard.</div>
+              </div>
+            </div>
+
             <div id="composer">
               <div id="input-area">
                 <div id="placeholder" aria-hidden="true">Ask about your screen or conversation, or <span class="keycap">⌘</span><span class="keycap">⏎</span> for Assist</div>

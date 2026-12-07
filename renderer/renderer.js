@@ -142,6 +142,22 @@
     messages.appendChild(aiEl);
   }
 
+  function sizeLatestResponse() {
+    const latest = messages.querySelector('.response-group.latest');
+    if (!latest) return;
+    const style = getComputedStyle(messages);
+    const room = messages.clientHeight - parseFloat(style.paddingTop || 0) - parseFloat(style.paddingBottom || 0);
+    latest.style.minHeight = Math.max(0, Math.floor(room)) + 'px';
+  }
+  if (typeof ResizeObserver === 'function') new ResizeObserver(sizeLatestResponse).observe(messages);
+
+  function scrollToResponseTop(group) {
+    if (!group.isConnected) return;
+    const offset = group.getBoundingClientRect().top - messages.getBoundingClientRect().top;
+    const style = getComputedStyle(messages);
+    messages.scrollTo({ top: messages.scrollTop + offset - parseFloat(style.paddingTop || 0), behavior: 'auto' });
+  }
+
   function isNearBottom(el, threshold = 72) {
     return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
   }
@@ -154,7 +170,9 @@
     pendingTokens = '';
     currentResponseText += chunk;
     if (streamingTextNode) streamingTextNode.appendData(chunk);
-    if (shouldFollow) messages.scrollTop = messages.scrollHeight;
+    // A new answer stays pinned at its top while it streams (see llm:start); only loose
+    // text outside an answer follows the bottom.
+    if (shouldFollow && !activeResponseGroup) messages.scrollTop = messages.scrollHeight;
   }
 
   function appendToken(t) {
@@ -433,88 +451,6 @@
     return false;
   }
 
-  // ---- Auto-fill the input box with transcribed speech from interviewer ----
-  function autoFillInputFromSTT(text) {
-    // If user has manually typed something different, don't overwrite
-    if (!inputFromSTT && input.value.trim().length > 0) return;
-
-    // Cancel any pending soft-clear (interviewer is still talking)
-    clearTimeout(softClearTimer);
-    composer.classList.remove('stt-dimmed');
-
-    const current = input.value.trim();
-    const newText = current ? current + ' ' + text : text;
-    input.value = newText;
-    inputFromSTT = true;
-    lastSTTValue = newText; // FIX #6: Track the STT value for edit detection
-    syncPlaceholder();
-
-    // Show filling state
-    composer.classList.add('stt-filling');
-    updateQuestionReadyState();
-    updateSendButtonState(); // FIX #9: Update send button state
-
-    // Reset the idle timer — after 2s of silence, check if question is complete
-    clearTimeout(questionFinalizeTimer);
-    questionFinalizeTimer = setTimeout(() => {
-      if (isLikelyCompleteQuestion(input.value)) {
-        composer.classList.add('stt-ready');
-        updateSendButtonState(); // FIX #9: Update send button when ready
-        // Subtle notification that question is ready
-        showToast('Press Enter to answer', 2500);
-      }
-    }, 1800);
-
-    // After 8s of no new words, save to history and keep stable
-    clearTimeout(sttFillTimer);
-    sttFillTimer = setTimeout(() => {
-      saveToQuestionHistory(input.value);
-      composer.classList.remove('stt-filling');
-      // Keep stt-ready if applicable
-      updateQuestionReadyState();
-      updateSendButtonState(); // FIX #9
-    }, 8000);
-  }
-
-  // ---- Soft clear: don't immediately wipe question when user speaks ----
-  function softClearSTTFill() {
-    // When the user speaks (You channel), don't immediately clear
-    // Instead, dim the input and wait — they might just be acknowledging
-    if (!inputFromSTT) return;
-    
-    // FIX #3: Reset userSpeechStart at the beginning before setting new timestamp
-    // This ensures we always track from fresh when a new soft-clear cycle begins
-    const now = Date.now();
-    if (!userSpeechStart) {
-      userSpeechStart = now;
-    }
-
-    // Dim the input to show it's in "pending clear" state
-    composer.classList.add('stt-dimmed');
-    
-    // Clear the finalization timer (user is responding)
-    clearTimeout(questionFinalizeTimer);
-
-    // Re-armed on every 'you' final, so this fires ~800ms after the user stops.
-    // The 2s test below is measured from the FIRST final of this cycle, so a brief
-    // acknowledgement ("mm-hm") leaves the question on screen while a sustained
-    // answer clears it. Firing at 2.5s instead would make that test always true.
-    clearTimeout(softClearTimer);
-    softClearTimer = setTimeout(() => {
-      const speechDuration = userSpeechStart ? Date.now() - userSpeechStart : 0;
-      if (speechDuration > 2000) {
-        // User has been speaking for a while — they're answering, clear the box
-        saveToQuestionHistory(input.value);
-        input.value = '';
-        inputFromSTT = false;
-        composer.classList.remove('stt-filling', 'stt-dimmed', 'stt-ready', 'stt-accumulating');
-        syncPlaceholder();
-        updateSendButtonState(); // FIX #9: Update send button state
-        userSpeechStart = null;
-      }
-    }, 800);
-  }
-
   // ---- Hard clear (called when user explicitly clears or types) ----
   // FIX #10: Add option to show toast when clearing
   function hardClearSTTFill(showUndoHint = false) {
@@ -551,7 +487,7 @@
   function syncPlaceholder() {
     placeholder.classList.toggle('hidden', input.value.length > 0 || document.activeElement === input);
     input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+    input.style.height = Math.min(input.scrollHeight, 66) + 'px';
   }
   
   // FIX #6: Track last STT value to detect substantial edits vs minor corrections
@@ -921,6 +857,117 @@
     if (!sysStream && !sysStarting) cue.startListening(); // main throttles retries
   }
   setInterval(listeningWatchdog, 2500);
+
+  // ---- live strip: what cue hears right now, above the input box ----
+  // Each source shows whether it delivers audio and pulses while it hears sound; the
+  // words appear as they are heard, italic while still being recognised, solid once final.
+  const liveStrip = $('#live-strip');
+  const liveLines = $('#live-lines');
+  const liveTitle = liveStrip.querySelector('.live-title');
+  const liveSources = {
+    mic: { el: liveStrip.querySelector('.live-src[data-src="mic"]'), name: 'Mic' },
+    system: { el: liveStrip.querySelector('.live-src[data-src="system"]'), name: 'PC audio' },
+  };
+  const lastLoudAt = { mic: 0, system: 0 };
+  const LIVE_LOUD_RMS = 300; // 16-bit RMS: above room noise, below normal speech
+  const LIVE_SOURCE_FRESH_MS = 3000;
+  const LIVE_TURN_GAP_MS = 2500; // a pause this long starts a new line for the same speaker
+  const LIVE_MAX_LINES = 40;
+  const LIVE_EMPTY_HTML = '<div class="live-empty">Words appear here as soon as they are heard.</div>';
+  const liveTurn = { you: null, them: null };
+
+  function noteLevel(source, buffer) {
+    try {
+      const samples = new Int16Array(buffer);
+      let sum = 0, count = 0;
+      for (let i = 0; i < samples.length; i += 4) { sum += samples[i] * samples[i]; count++; }
+      if (count && Math.sqrt(sum / count) > LIVE_LOUD_RMS) lastLoudAt[source] = Date.now();
+    } catch (_) { /* odd-sized buffer: skip the level, the audio is still sent */ }
+  }
+
+  function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+
+  function paintLiveSources() {
+    const now = Date.now();
+    const streams = { mic: micStream, system: sysStream };
+    let anyOn = false;
+    for (const source of ['mic', 'system']) {
+      const { el, name } = liveSources[source];
+      const on = captureActive && !!streams[source] && now - lastPcmAt[source] < LIVE_SOURCE_FRESH_MS;
+      anyOn = anyOn || on;
+      el.classList.toggle('on', on);
+      el.classList.toggle('hearing', on && now - lastLoudAt[source] < 350);
+      el.classList.toggle('missing', captureActive && !on);
+      setText(el.querySelector('.src-label'), on ? name : name + ' off');
+    }
+    liveStrip.classList.toggle('off', !anyOn);
+    setText(liveTitle, !captureActive ? 'Not listening' : anyOn ? 'Listening' : 'Connecting…');
+  }
+  setInterval(paintLiveSources, 150);
+
+  // The line for a speaker's current turn: reused while they keep talking, new after a
+  // long pause or once the other speaker has said something since.
+  function liveLineFor(channel, create) {
+    const line = liveTurn[channel];
+    const current = line && line.isConnected && Date.now() - Number(line.dataset.at || 0) < LIVE_TURN_GAP_MS &&
+      (line === liveLines.lastElementChild || line.querySelector('.interim').textContent);
+    if (current) return line;
+    if (!create) return null;
+    const empty = liveLines.querySelector('.live-empty');
+    if (empty) empty.remove();
+    const fresh = document.createElement('div');
+    fresh.className = 'live-line ' + channel;
+    const who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = channel === 'them' ? 'Them' : 'You';
+    const body = document.createElement('span');
+    body.className = 'body';
+    const final = document.createElement('span');
+    final.className = 'final';
+    const interim = document.createElement('span');
+    interim.className = 'interim';
+    body.append(final, interim);
+    fresh.append(who, body);
+    liveLines.appendChild(fresh);
+    while (liveLines.children.length > LIVE_MAX_LINES) liveLines.firstElementChild.remove();
+    liveTurn[channel] = fresh;
+    return fresh;
+  }
+
+  // Keeps the newest words in view unless the user scrolled back in the strip.
+  function updateLiveLines(change) {
+    const atBottom = liveLines.scrollHeight - liveLines.scrollTop - liveLines.clientHeight < 24;
+    change();
+    if (atBottom) liveLines.scrollTop = liveLines.scrollHeight;
+  }
+
+  function showLiveInterim(channel, text) {
+    updateLiveLines(() => {
+      const line = liveLineFor(channel, !!text);
+      if (!line) return;
+      const final = line.querySelector('.final').textContent;
+      setText(line.querySelector('.interim'), text ? (final ? ' ' : '') + text : '');
+      line.dataset.at = String(Date.now());
+      if (!text && !final) line.remove();
+      if (!liveLines.children.length) liveLines.innerHTML = LIVE_EMPTY_HTML;
+    });
+  }
+
+  function showLiveFinal(channel, text) {
+    updateLiveLines(() => {
+      const line = liveLineFor(channel, true);
+      const final = line.querySelector('.final');
+      final.textContent = final.textContent ? final.textContent + ' ' + text : text;
+      line.querySelector('.interim').textContent = '';
+      line.dataset.at = String(Date.now());
+    });
+  }
+
+  function clearLiveLines() {
+    liveTurn.you = null;
+    liveTurn.them = null;
+    liveLines.innerHTML = LIVE_EMPTY_HTML;
+  }
   let deviceChangeTimer = null;
   if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
     navigator.mediaDevices.addEventListener('devicechange', () => {
@@ -954,8 +1001,7 @@
       }
       interviewerTurnCount = 0;
       clearMessages();
-      // Also clear the floating interim bar
-      if (interimEl) { interimEl.textContent = ''; interimEl.classList.remove('show'); }
+      clearLiveLines();
       // FIX #1: Use ts-list instead of non-existent transcript-list
       const list = document.getElementById('ts-list');
       if (list) list.innerHTML = '<div class="ts-placeholder">Conversation history will appear here when listening.</div>';
@@ -1073,6 +1119,7 @@
         attempt.processor = new AudioWorkletNode(attempt.context, 'cue-audio-processor');
         attempt.processor.port.onmessage = (e) => {
           lastPcmAt.mic = Date.now();
+          noteLevel('mic', e.data);
           cue.micPcm(e.data);
         };
         source.connect(attempt.processor);
@@ -1091,6 +1138,7 @@
           const f = e.inputBuffer.getChannelData(0);
           const out = new Int16Array(f.length);
           for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+          noteLevel('mic', out.buffer);
           cue.micPcm(out.buffer);
         };
         attempt.processor = { _legacy: true, proc: micProc, node: micNode, sink };
@@ -1204,6 +1252,7 @@
         sysWorklet = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
         sysWorklet.port.onmessage = (e) => {
           lastPcmAt.system = Date.now();
+          noteLevel('system', e.data);
           cue.systemPcm(e.data);
         };
         source.connect(sysWorklet);
@@ -1220,6 +1269,7 @@
           const f = e.inputBuffer.getChannelData(0);
           const out = new Int16Array(f.length);
           for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+          noteLevel('system', out.buffer);
           cue.systemPcm(out.buffer);
         };
         sysWorklet = { _legacy: true, proc: sysProc, node: sysNode, sink };
@@ -1435,11 +1485,6 @@
     } else {
       stopMic();
       stopSystemAudio();
-      // FIX #2: Clear interim element when capture stops
-      if (interimEl) {
-        interimEl.textContent = '';
-        interimEl.classList.remove('show');
-      }
       // Don't auto-close sidebar — let user keep it open if they want
     }
     if (active && mode === 'local') {
@@ -1451,37 +1496,7 @@
     }
   });
 
-  // ---- real-time transcript display (interim + final) ----
-  let interimEl = null;
-  function getOrCreateInterimEl() {
-    if (!interimEl) {
-      interimEl = document.createElement('div');
-      interimEl.className = 'interim-transcript';
-      // Insert into panel-main (the left column), before the action row
-      const panelMain = document.getElementById('panel-main');
-      const actionRow = document.getElementById('action-row');
-      if (panelMain && actionRow && actionRow.parentNode === panelMain) {
-        panelMain.insertBefore(interimEl, actionRow);
-      } else if (panelMain) {
-        panelMain.appendChild(interimEl);
-      } else {
-        document.getElementById('panel').appendChild(interimEl);
-      }
-    }
-    return interimEl;
-  }
-  // FIX #12: Show interim text in input box (grayed/italic) before final arrives
-  let inputInterimEl = null;
-  function showInterimInInput(text) {
-    if (!inputInterimEl) {
-      inputInterimEl = document.createElement('span');
-      inputInterimEl.className = 'input-interim';
-      // FIX #2: Insert into composer (not input-area) for correct positioning
-      composer.appendChild(inputInterimEl);
-    }
-    inputInterimEl.textContent = text;
-    inputInterimEl.style.display = text ? 'block' : 'none';
-  }
+  let inputInterimEl = null; // legacy in-box preview; the live strip replaced it
   function clearInputInterim() {
     if (inputInterimEl) {
       inputInterimEl.textContent = '';
@@ -1490,32 +1505,19 @@
   }
   
   cue.on('stt:interim', ({ channel, text }) => {
+    showLiveInterim(channel, text || '');
     if (!text) {
-      // The words so far became final (or were dropped): clear the live preview.
-      if (interimEl) { interimEl.textContent = ''; interimEl.classList.remove('show'); }
+      // The words so far became final (or were dropped): clear the sidebar preview.
       if (tsSidebarInterimEl) { tsSidebarInterimEl.remove(); tsSidebarInterimEl = null; }
-      if (channel === 'them') clearInputInterim();
       return;
     }
     setLiveDotState('transcribing');
-    const el = getOrCreateInterimEl();
-    const label = channel === 'them' ? 'Them' : 'You';
-    el.textContent = `${label}: ${text}`;
-    el.classList.add('show');
     appendTranscriptHistoryTurn(channel, text, true); // update sidebar interim
-    
-    // FIX #12: Show interviewer's interim speech in input area
-    if (channel === 'them' && !input.value.trim()) {
-      showInterimInInput(text);
-    }
   });
-  cue.on('stt:final', ({ channel, text }) => {
+  cue.on('stt:final', () => {
     setLiveDotState('idle');
-    // Clear interim when we get a final
-    if (interimEl) { interimEl.textContent = ''; interimEl.classList.remove('show'); }
     clearTranscriptInterim();
-    clearInputInterim(); // FIX #12: Clear interim text from input area
-    // sidebar: the final turn is added via the 'transcript' event below
+    // the final words reach the strip and the sidebar via the 'transcript' event below
   });
   cue.on('stt:status', ({ channel, status, provider }) => {
     cue.log(`[stt] ${provider || channel || 'unknown'} ${status}`);
@@ -1623,11 +1625,15 @@
     messages.appendChild(group);
     activeResponseGroup = group;
     activeCopyButton = copyButton;
-    // A new answer is an explicit navigation event. During streaming, follow
-    // only while the user remains near the bottom so reading older text wins.
-    requestAnimationFrame(() => {
-      if (group.isConnected) group.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // A new answer always opens at its top. It gets at least the chat's height, so its
+    // first line can sit at the top of the chat even while it is still short.
+    messages.querySelectorAll('.response-group.latest').forEach((older) => {
+      older.classList.remove('latest');
+      older.style.minHeight = '';
     });
+    group.classList.add('latest');
+    sizeLatestResponse();
+    requestAnimationFrame(() => scrollToResponseTop(group));
     setBusy(true);
   });
   cue.on('llm:token', ({ text }) => appendToken(text));
@@ -1641,15 +1647,9 @@
   cue.on('transcript', ({ channel, text }) => {
     if (!text || text.trim().length < 2 || /^[?!.,;:\-…]+$/.test(text.trim())) return;
     appendTranscriptHistoryTurn(channel, text, false);
-    // Auto-fill the input box with Them (interviewer) speech
-    if (channel === 'them') {
-      interviewerTurnCount++;
-      cancelSoftClear(); // Interviewer is speaking, cancel any pending clear
-      autoFillInputFromSTT(text);
-    } else {
-      // User spoke — soft clear (don't immediately wipe, wait to see if they're really answering)
-      softClearSTTFill();
-    }
+    showLiveFinal(channel, text.trim());
+    // What is heard shows in the live strip; the input box is only for typing.
+    if (channel === 'them') interviewerTurnCount++;
   });
   let statusTimer = null;
   function showStatus(message) {

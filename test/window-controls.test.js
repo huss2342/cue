@@ -100,3 +100,28 @@ test('when live transcription drops, cue keeps listening in batch, says so, and 
   const sttStatus = renderer.slice(renderer.indexOf("cue.on('stt:status'"), renderer.indexOf("cue.on('vad:state'"));
   assert.match(sttStatus, /status === 'batch'/);
 });
+
+test('a live strip above the input box shows what each source hears, word by word', () => {
+  const strip = html.indexOf('id="live-strip"');
+  assert.ok(strip > html.indexOf('id="action-row"') && strip < html.indexOf('id="composer"'), 'strip sits between the actions and the input box');
+  assert.match(html, /data-src="mic"[\s\S]*data-src="system"/);
+  assert.match(renderer, /function noteLevel\(source, buffer\)/);
+  assert.equal((renderer.match(/noteLevel\('mic'/g) || []).length, 2);
+  assert.equal((renderer.match(/noteLevel\('system'/g) || []).length, 2);
+  assert.match(renderer, /setInterval\(paintLiveSources, 150\)/);
+  const interim = renderer.slice(renderer.indexOf("cue.on('stt:interim'"), renderer.indexOf("cue.on('stt:final'"));
+  assert.match(interim, /showLiveInterim\(channel, text \|\| ''\)/);
+  const finals = renderer.slice(renderer.indexOf("cue.on('transcript'"), renderer.indexOf('let statusTimer'));
+  assert.match(finals, /showLiveFinal\(channel, text\.trim\(\)\)/);
+  // the input box is only for typing now: heard speech is not copied into it
+  assert.doesNotMatch(renderer, /autoFillInputFromSTT|showInterimInInput|getOrCreateInterimEl/);
+  assert.match(styles, /#input \{ font-size: 14px; max-height: 66px; \}/);
+  assert.match(renderer, /Math\.min\(input\.scrollHeight, 66\)/);
+});
+
+test('a new answer opens at its top and streaming text does not pull the view down', () => {
+  const start = renderer.slice(renderer.indexOf("cue.on('llm:start'"), renderer.indexOf("cue.on('llm:token'"));
+  assert.match(start, /group\.classList\.add\('latest'\);\s*sizeLatestResponse\(\);\s*requestAnimationFrame\(\(\) => scrollToResponseTop\(group\)\);/);
+  assert.match(renderer, /if \(shouldFollow && !activeResponseGroup\) messages\.scrollTop = messages\.scrollHeight;/);
+  assert.match(renderer, /new ResizeObserver\(sizeLatestResponse\)\.observe\(messages\)/);
+});

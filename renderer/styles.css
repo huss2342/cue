@@ -1395,6 +1395,98 @@ html[data-text-size="large"] .ai-text { font-size: 17px; line-height: 1.72; }
 #input { font-size: 15px; line-height: 1.5; caret-color: #aabaff; }
 #composer-bottom { gap: 6px; }
 
+/* Compact input box: the live strip above it shows what is heard, so the box is only
+   for typing and stays small (up to 3 lines before it scrolls). */
+#composer {
+  margin-top: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  gap: 6px;
+}
+#input { font-size: 14px; max-height: 66px; }
+
+/* Live strip: what cue hears right now, just above the input box */
+.live-strip {
+  margin-top: 8px;
+  padding: 7px 10px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(34, 197, 94, 0.24);
+  background: rgba(34, 197, 94, 0.055);
+  transition: border-color 160ms ease, background 160ms ease;
+}
+.live-strip.off {
+  border-color: rgba(255, 207, 122, 0.30);
+  background: rgba(255, 207, 122, 0.05);
+}
+.live-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(170, 255, 200, 0.92);
+}
+.live-strip.off .live-head { color: #ffcf7a; }
+.live-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--live);
+  animation: pulse 2s infinite;
+}
+.live-strip.off .live-pulse { background: #ffcf7a; animation: none; }
+.live-sources { display: inline-flex; gap: 12px; margin-left: auto; }
+.live-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  font-size: 11px;
+  color: rgba(226, 233, 250, 0.5);
+}
+.live-src .lvl {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.25);
+  transition: transform 90ms ease, box-shadow 90ms ease, background 160ms ease;
+}
+.live-src.on { color: rgba(226, 233, 250, 0.82); }
+.live-src.on .lvl { background: var(--live); }
+.live-src.hearing .lvl {
+  transform: scale(1.4);
+  box-shadow: 0 0 0 3px rgba(34, 255, 122, 0.22), 0 0 10px rgba(34, 255, 122, 0.75);
+}
+.live-src.missing { color: #ffcf7a; }
+.live-src.missing .lvl { background: #ffcf7a; }
+.live-lines {
+  margin-top: 5px;
+  max-height: 78px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: rgba(238, 243, 255, 0.9);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.live-line { display: flex; gap: 7px; }
+.live-line .who {
+  flex: 0 0 34px;
+  padding-top: 1px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #a9bcff;
+}
+.live-line.you .who { color: rgba(170, 255, 200, 0.85); }
+.live-line .body { min-width: 0; }
+.live-line .interim { color: rgba(238, 243, 255, 0.52); font-style: italic; }
+.live-empty { color: rgba(226, 233, 250, 0.45); font-style: italic; }
+
 .smart-pill,
 .history-btn,
 .more-btn,
