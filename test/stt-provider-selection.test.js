@@ -35,3 +35,17 @@ test('explicit cloud selection does not cross-fallback to another provider', () 
   assert.deepEqual(openai.providers, ['openai']);
   assert.deepEqual(gemini.providers, ['gemini']);
 });
+
+test('a Gemini key alone streams with Gemini Live instead of batch transcription', () => {
+  const selected = createStreamingSTT({ sttProvider: 'auto', apiKeys: { gemini: 'gemini-key' } }, 'them', callbacks);
+  assert.equal(selected.type, 'streaming');
+  assert.equal(selected.provider, 'gemini-live');
+  assert.equal(selected.instance.model, 'gemini-3.5-transcribe-live');
+});
+
+test('explicit Gemini selection streams with Gemini Live; Deepgram still wins on auto', () => {
+  const gemini = createStreamingSTT({ sttProvider: 'gemini', apiKeys: { gemini: 'gemini-key', deepgram: 'deepgram-key' } }, 'you', callbacks);
+  assert.equal(gemini.provider, 'gemini-live');
+  const auto = createStreamingSTT({ sttProvider: 'auto', apiKeys: { gemini: 'gemini-key', deepgram: 'deepgram-key' } }, 'you', callbacks);
+  assert.equal(auto.provider, 'deepgram');
+});

@@ -39,15 +39,19 @@ class AdaptiveVAD {
 
   // Process a chunk of Int16 PCM audio
   processChunk(pcmBuffer) {
-    const samples = pcmBuffer.length / 2;
+    // Capture chunks are not a whole number of frames: carry the remainder into the next
+    // chunk so no audio is skipped.
+    const buf = this._carry && this._carry.length ? Buffer.concat([this._carry, pcmBuffer]) : pcmBuffer;
+    const frameBytes = this.frameSize * 2;
     let offset = 0;
 
-    while (offset + this.frameSize * 2 <= pcmBuffer.length) {
-      const frame = pcmBuffer.slice(offset, offset + this.frameSize * 2);
+    while (offset + frameBytes <= buf.length) {
+      const frame = buf.subarray(offset, offset + frameBytes);
       const energy = this._computeRMS(frame);
       this._processFrame(energy);
-      offset += this.frameSize * 2;
+      offset += frameBytes;
     }
+    this._carry = offset < buf.length ? Buffer.from(buf.subarray(offset)) : null;
   }
 
   _computeRMS(frame) {
@@ -135,6 +139,7 @@ class AdaptiveVAD {
     this.silenceFrameCount = 0;
     this.totalSpeechFrames = 0;
     this.noiseFloor = 80;
+    this._carry = null;
   }
 }
 

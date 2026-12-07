@@ -5,7 +5,9 @@
 class CueAudioProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._bufferSize = 4096; // accumulate before sending (matches old ScriptProcessor)
+    // 100 ms at 16 kHz: small chunks keep live transcription close to real time
+    // (Gemini Live recommends ~100 ms of audio per message).
+    this._bufferSize = 1600;
     this._buffer = new Float32Array(this._bufferSize);
     this._writeIndex = 0;
   }

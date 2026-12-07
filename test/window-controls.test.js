@@ -70,3 +70,21 @@ test('the picked mic is saved, applied at once, and falls back to the default wh
   const change = renderer.slice(renderer.indexOf("micSelect.addEventListener('change'"), renderer.indexOf('// A source can stop without an error'));
   assert.match(change, /stopMic\(\);\s*nextMicTryAt = 0;\s*listeningWatchdog\(\);/);
 });
+
+test('What should I say? answers auto-filled interviewer text from the settled live transcript', () => {
+  const start = renderer.indexOf('function answerWhatShouldISay()');
+  const fn = renderer.slice(start, renderer.indexOf('function stopAnswer()', start));
+  assert.match(fn, /const \{ text, wasFromSTT \} = consumeComposerText\(\);/);
+  assert.match(fn, /if \(text && !wasFromSTT\) \{\s*runMode\('answerThis', text\);/);
+  assert.match(fn, /runMode\('say', ''\);/);
+  // main finishes the sentence being spoken before building the answer
+  assert.match(main, /stt\.settle\(STREAMING_SETTLE_MS\)/);
+  assert.match(main, /if \(mode !== 'leetcode'\) await settleTranscript\(\);/);
+});
+
+test('live words are sent in 100 ms chunks and an empty interim clears the preview', () => {
+  const worklet = fs.readFileSync(path.join(root, 'renderer', 'audio-worklet-processor.js'), 'utf8');
+  assert.match(worklet, /this\._bufferSize = 1600;/);
+  const handler = renderer.slice(renderer.indexOf("cue.on('stt:interim'"), renderer.indexOf("cue.on('stt:final'"));
+  assert.match(handler, /if \(!text\) \{/);
+});

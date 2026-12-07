@@ -469,6 +469,7 @@ const TRANSCRIPT_SETTLE_MS = 4000;
 // Clips shorter than this are a cough or a click, not words, and speech models invent
 // whole sentences for them. (Utterances include ~300 ms of lead-in, so "yes" still passes.)
 const STT_MIN_UTTERANCE_BYTES = 16000 * 2 * 0.5;
+const STREAMING_SETTLE_MS = 1500;
 let batchTranscriber = null;
 let sttPausedUntil = 0;
 let lastSttNoticeAt = 0;
@@ -566,6 +567,13 @@ function stopBatchTranscriber() {
 // Waits briefly for words that were just spoken to reach the transcript, so a reply
 // requested right after the interviewer stops talking is built from their question.
 async function settleTranscript() {
+  // Streaming: finish the sentence being spoken right now (about 0.3 s with Gemini Live).
+  const streams = Object.values(streamingSTT).filter((stt) => stt && stt.hasPending && stt.hasPending());
+  if (streams.length) {
+    try {
+      await Promise.all(streams.map((stt) => stt.settle(STREAMING_SETTLE_MS)));
+    } catch (_) { /* best effort: answer with what was transcribed */ }
+  }
   if (!batchTranscriber || !batchTranscriber.hasPending()) return;
   try {
     await batchTranscriber.settle(TRANSCRIPT_SETTLE_MS);

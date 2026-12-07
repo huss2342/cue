@@ -119,7 +119,7 @@ cue uses **your own** API key, so it's free to run (you only pay your AI provide
 |---|---|---|
 | **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | One key does everything — **but** for the *listening* features the key must have **Whisper / audio** access (a "restricted" project key that only allows chat will give a 403 on transcription). |
 | **Anthropic (Claude)** | [console.anthropic.com](https://console.anthropic.com) | Great for screen & coding help. Claude has no speech-to-text, so add an OpenAI or Gemini key too if you want the listening features. |
-| **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | One key does chat + transcription. |
+| **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | One key does chat + live transcription (Gemini Live shows words about half a second after they are spoken). |
 | **Azure AI Foundry** | [ai.azure.com](https://ai.azure.com) | Paste your **endpoint** plus your key in Settings. **Azure OpenAI:** `https://&lt;resource&gt;.openai.azure.com/openai` — **AI Foundry:** `https://&lt;host&gt;.cognitiveservices.azure.com` (cue appends `/openai/v1` itself). The **model** fields are your deployment names. No speech-to-text — add an OpenAI or Gemini key for listening. |
 | **Custom** | Your endpoint or gateway | Any OpenAI-compatible Chat Completions endpoint. The API key is optional for unauthenticated local servers. |
 
@@ -166,7 +166,7 @@ cue is hidden from most screen-share tools automatically — **Google Meet, Micr
 - **Assist** (`⌘` `↵`) — broader help using your typed request, screen, and recent conversation.
 - **What should I say?** (`⌘` `⇧` `↵`) — drafts a natural reply to the latest question cue heard, or to a question you pasted.
 - **`⌘` `H` — Solve what's on screen.** Screenshots a coding problem and returns the approach, code, and time/space complexity.
-- **Listen** (top bar) — starts transcription of your microphone and meeting audio. It changes to **Stop listening** while active.
+- **Always listening** — cue transcribes your microphone and meeting audio from launch. Pick the microphone in the top bar, next to **Drag to move**.
 - **Type a question** in the box and press `↵` to ask about your screen or conversation.
 - **Smart** — flip it on for a more capable model; choose Concise, Balanced, or Detailed independently under **Settings → Style**.
 - **Hide** collapses the panel to just the top bar. Drag cue around by the **top pill**. Quit with `⌘` `⇧` `X` on macOS or `Ctrl` `Shift` `X` on Windows.
@@ -192,6 +192,8 @@ cue is an [Electron](https://www.electronjs.org/) app. Everything runs locally e
 - **Meeting audio ("Them")** — `getDisplayMedia` captures system output on its own channel so cue knows *who* said what. Windows uses loopback directly; macOS 15+ uses the native system picker and requires the user to select a screen and allow system audio.
 
 Both audio streams are transcribed by the independently selected speech provider (local whisper.cpp, Deepgram, OpenAI, or Gemini) and fed, with an optional screenshot, to your chat model. Responses **stream** into the panel word-by-word.
+
+Deepgram, OpenAI and Gemini transcribe live: words appear while they are spoken. Gemini uses Gemini Live (`gemini-3.5-transcribe-live`, verbatim mode) with the same key as chat; if it cannot connect, cue falls back to transcribing one sentence at a time. Asking for a reply mid-sentence finishes that sentence first, so the answer covers the question being asked.
 
 When Local transcription is selected, Cue runs one persistent `whisper-server` sidecar bound to `127.0.0.1` on a temporary port with a random request path. Voice activity detection creates bounded in-memory utterances with pre-roll, and both channels share a serialized inference queue because one Whisper context must not process concurrent requests. Stop immediately ends new audio capture, drains the current queue for a bounded period, then terminates the sidecar.
 

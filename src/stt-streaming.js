@@ -4,7 +4,8 @@
 // This module manages a persistent WebSocket connection for real-time transcription
 // with sub-200ms latency, interim results, and automatic reconnection.
 
-const { looksLikeHallucination } = require('./stt');
+const { looksLikeHallucination, buildVocabPrompt } = require('./stt');
+const { GeminiLiveSTT } = require('./gemini-live-stt');
 const { pcmToWav } = require('./wav');
 const { CURRENT_GEMINI_DEFAULT } = require('./llm');
 
@@ -401,7 +402,7 @@ async function transcribeBatchGemini(apiKey, wav) {
 // ============================================================================
 // Unified Streaming STT Factory
 // Creates the best available streaming STT based on the user's API keys.
-// Priority: Deepgram (lowest latency) > OpenAI Realtime > Batch fallback
+// Priority: Deepgram (lowest latency) > OpenAI Realtime > Gemini Live > Batch fallback
 // ============================================================================
 
 function createStreamingSTT(settings, channel, callbacks) {
@@ -409,7 +410,7 @@ function createStreamingSTT(settings, channel, callbacks) {
   const selectedProvider = settings.sttProvider || 'auto';
   const { onTranscript, onInterim, onError, onStatusChange } = callbacks;
 
-  if (selectedProvider === 'local' || selectedProvider === 'gemini') {
+  if (selectedProvider === 'local') {
     return { type: 'batch', provider: selectedProvider, instance: null };
   }
 
@@ -437,7 +438,19 @@ function createStreamingSTT(settings, channel, callbacks) {
     return { type: 'streaming', provider: 'openai-realtime', instance: stt };
   }
 
-  // Priority 3: Batch fallback (Gemini or Whisper via old system)
+  // Priority 3: Gemini Live transcription (same key as the answers; words in ~0.5 s)
+  if ((selectedProvider === 'auto' || selectedProvider === 'gemini') && keys.gemini) {
+    const stt = new GeminiLiveSTT(keys.gemini, {
+      vocabulary: buildVocabPrompt(settings).split(/,\s*/),
+      onTranscript: (text) => onTranscript(channel, text),
+      onInterim: (text) => onInterim(channel, text),
+      onError,
+      onStatusChange: (status) => onStatusChange(channel, status)
+    });
+    return { type: 'streaming', provider: 'gemini-live', instance: stt };
+  }
+
+  // Priority 4: Batch fallback (Whisper via the old system)
   return {
     type: 'batch',
     provider: selectedProvider === 'auto' && keys.gemini ? 'gemini' : 'none',
@@ -448,6 +461,7 @@ function createStreamingSTT(settings, channel, callbacks) {
 module.exports = {
   OpenAIRealtimeSTT,
   DeepgramStreamingSTT,
+  GeminiLiveSTT,
   createStreamingSTT,
   transcribeBatchOpenAI,
   transcribeBatchGemini

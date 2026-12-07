@@ -19,7 +19,8 @@ const FILES_THAT_CALL_GEMINI = [
   'src/llm.js',
   'src/store.js',
   'src/stt.js',
-  'src/stt-streaming.js'
+  'src/stt-streaming.js',
+  'src/gemini-live-stt.js'
 ];
 
 test('CURRENT_GEMINI_DEFAULT is not a known-retired Gemini model id', () => {

@@ -616,8 +616,11 @@
 
   function answerWhatShouldISay() {
     if (busy) return;
-    const { text } = consumeComposerText();
-    if (text) {
+    const { text, wasFromSTT } = consumeComposerText();
+    // Text cue filled in from the interviewer's speech lags the live transcript (a sentence
+    // still being spoken is not in it yet), so that case answers from the transcript, which
+    // main brings up to date first. Text the user typed or edited is answered as written.
+    if (text && !wasFromSTT) {
       runMode('answerThis', text);
       return;
     }
@@ -1080,7 +1083,7 @@
         // Fallback to ScriptProcessor if AudioWorklet fails (shouldn't happen in Electron 33+)
         cue.log('AudioWorklet failed, falling back to ScriptProcessor: ' + workletErr.message);
         const micNode = attempt.context.createMediaStreamSource(attempt.stream);
-        const micProc = attempt.context.createScriptProcessor(4096, 1, 1);
+        const micProc = attempt.context.createScriptProcessor(2048, 1, 1);
         const sink = attempt.context.createGain(); sink.gain.value = 0;
         micNode.connect(micProc); micProc.connect(sink); sink.connect(attempt.context.destination);
         micProc.onaudioprocess = (e) => {
@@ -1209,7 +1212,7 @@
         // Fallback to ScriptProcessor
         cue.log('system audio AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
         const sysNode = sysCtx.createMediaStreamSource(new MediaStream(tracks));
-        const sysProc = sysCtx.createScriptProcessor(4096, 1, 1);
+        const sysProc = sysCtx.createScriptProcessor(2048, 1, 1);
         const sink = sysCtx.createGain(); sink.gain.value = 0;
         sysNode.connect(sysProc); sysProc.connect(sink); sink.connect(sysCtx.destination);
         sysProc.onaudioprocess = (e) => {
@@ -1487,6 +1490,13 @@
   }
   
   cue.on('stt:interim', ({ channel, text }) => {
+    if (!text) {
+      // The words so far became final (or were dropped): clear the live preview.
+      if (interimEl) { interimEl.textContent = ''; interimEl.classList.remove('show'); }
+      if (tsSidebarInterimEl) { tsSidebarInterimEl.remove(); tsSidebarInterimEl = null; }
+      if (channel === 'them') clearInputInterim();
+      return;
+    }
     setLiveDotState('transcribing');
     const el = getOrCreateInterimEl();
     const label = channel === 'them' ? 'Them' : 'You';
@@ -2108,7 +2118,7 @@
     // 'auto' walks the same fallback chain src/stt.js builds; an explicit choice
     // is reported as-is so the status line matches what will actually be used.
     const selectedSttProvider = settings.sttProvider || 'auto';
-    const automaticStt = hasKey('deepgram') ? 'Deepgram (streaming)' : (hasKey('openai') ? 'OpenAI Realtime' : (hasKey('groq') ? 'Groq Whisper' : (hasKey('gemini') ? 'Gemini (batch)' : 'none')));
+    const automaticStt = hasKey('deepgram') ? 'Deepgram (streaming)' : (hasKey('openai') ? 'OpenAI Realtime' : (hasKey('gemini') ? 'Gemini Live (streaming)' : (hasKey('groq') ? 'Groq Whisper' : 'none')));
     const stt = selectedSttProvider === 'auto' ? automaticStt : selectedSttProvider;
     const ready = [
       settings.resumeText ? '✓ resume' : null,
