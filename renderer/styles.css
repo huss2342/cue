@@ -1463,6 +1463,32 @@ html[data-text-size="large"] .ai-text { font-size: 17px; line-height: 1.72; }
 }
 .live-src.missing { color: #ffcf7a; }
 .live-src.missing .lvl { background: #ffcf7a; }
+button.live-src {
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  padding: 2px 6px;
+  background: transparent;
+  cursor: pointer;
+}
+.pc-audio-details {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.2);
+  color: var(--tx-1);
+  font-size: 12px;
+}
+.pc-audio-details p { margin: 0 0 5px; }
+.pc-audio-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.pc-audio-actions button {
+  padding: 3px 7px;
+  border: 1px solid rgba(226, 233, 250, 0.35);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.pc-audio-actions button:disabled { opacity: 0.5; cursor: default; }
 .live-lines {
   margin-top: 5px;
   max-height: 78px;

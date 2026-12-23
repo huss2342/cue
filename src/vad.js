@@ -3,10 +3,6 @@
 // It provides much better segmentation than a simple RMS gate by tracking
 // speech onset, continuation, and offset with hysteresis.
 //
-// For the renderer side, we integrate @ricky0123/vad-web (Silero VAD via ONNX)
-// which is the gold standard for browser-based VAD. This file handles the
-// server/main-process side.
-
 class AdaptiveVAD {
   constructor(options = {}) {
     // Configurable thresholds

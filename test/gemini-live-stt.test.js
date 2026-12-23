@@ -102,6 +102,22 @@ test('shows words as they are spoken and stores each finished segment once', () 
   stt.disconnect();
 });
 
+test('keeps queued end-of-speech signals between turns when connecting', () => {
+  const { stt, sockets } = makeStt();
+  stt.connect();
+  stt.finishAudio();
+  stt.sendAudio(pcm(1));
+  stt.finishAudio();
+  stt.sendAudio(pcm(2));
+  sockets[0].connect();
+  stt.finishAudio();
+  const inputs = sockets[0].sent.filter((message) => message.realtimeInput);
+  assert.deepEqual(inputs.map(({ realtimeInput }) => realtimeInput.audioStreamEnd
+    ? 'end'
+    : Buffer.from(realtimeInput.audio.data, 'base64')[0]), [1, 'end', 2, 'end']);
+  stt.disconnect();
+});
+
 test('settle finishes the sentence being spoken so a reply can include it', async () => {
   const { stt, sockets, events } = makeStt();
   stt.connect();

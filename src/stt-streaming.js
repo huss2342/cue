@@ -30,6 +30,7 @@ class OpenAIRealtimeSTT {
     this._reconnectDelay = 1000;
     this._pendingAudio = [];
     this._sessionReady = false;
+    this._turnBytes = 0;
   }
 
   async connect() {
@@ -60,6 +61,7 @@ class OpenAIRealtimeSTT {
             audio: {
               input: {
                 format: { type: 'audio/pcm', rate: 24000 },
+                turn_detection: null,
                 transcription: {
                   model: this.model,
                   language: 'en'
@@ -82,6 +84,7 @@ class OpenAIRealtimeSTT {
       this.ws.on('close', (code) => {
         this.connected = false;
         this._sessionReady = false;
+        this._turnBytes = 0;
         this.onStatusChange('disconnected');
         if (code !== 1000 && !this.reconnecting) {
           this._attemptReconnect();
@@ -99,7 +102,6 @@ class OpenAIRealtimeSTT {
 
   _handleEvent(event) {
     switch (event.type) {
-      case 'session.created':
       case 'session.updated':
         this._sessionReady = true;
         this._flushPendingAudio();
@@ -115,6 +117,7 @@ class OpenAIRealtimeSTT {
         if (event.transcript && event.transcript.trim()) {
           this.onTranscript(event.transcript.trim());
         }
+        this.onInterim('');
         break;
 
       case 'input_audio_buffer.speech_started':
@@ -144,13 +147,26 @@ class OpenAIRealtimeSTT {
       return;
     }
 
-    // Resample 16kHz -> 24kHz (linear interpolation) since the API requires 24kHz
-    const resampled = this._resample16to24(Buffer.from(pcmBuffer));
-    const b64 = resampled.toString('base64');
+    const pcm = Buffer.from(pcmBuffer);
+    const resampled = this._resample16to24(pcm);
     this._sendEvent({
       type: 'input_audio_buffer.append',
-      audio: b64
+      audio: resampled.toString('base64')
     });
+    this._turnBytes += pcm.length;
+    if (this._turnBytes >= 16000 * 2 * 25) this.finishAudio();
+  }
+
+  finishAudio() {
+    if (!this.connected || !this._sessionReady) {
+      if (this._pendingAudio.at(-1)) this._pendingAudio.push(null);
+      return;
+    }
+    if (!this._turnBytes) return;
+    // Commits require at least 100 ms of audio. A reconnect or long-turn
+    // commit can leave a shorter final fragment in the server buffer.
+    this._sendEvent({ type: this._turnBytes >= 3200 ? 'input_audio_buffer.commit' : 'input_audio_buffer.clear' });
+    this._turnBytes = 0;
   }
 
   _resample16to24(pcm16kHz) {
@@ -173,12 +189,8 @@ class OpenAIRealtimeSTT {
   _flushPendingAudio() {
     while (this._pendingAudio.length > 0) {
       const chunk = this._pendingAudio.shift();
-      const resampled = this._resample16to24(Buffer.from(chunk));
-      const b64 = resampled.toString('base64');
-      this._sendEvent({
-        type: 'input_audio_buffer.append',
-        audio: b64
-      });
+      if (chunk) this.sendAudio(chunk);
+      else this.finishAudio();
     }
   }
 
@@ -205,6 +217,7 @@ class OpenAIRealtimeSTT {
   disconnect() {
     this._sessionReady = false;
     this._pendingAudio = [];
+    this._turnBytes = 0;
     if (this.ws) {
       this.ws.close(1000);
       this.ws = null;
@@ -304,7 +317,7 @@ class DeepgramStreamingSTT {
       // Deepgram splits one spoken sentence into several is_final segments and only sets
       // speech_final on the last one. Accumulate the is_final pieces and emit a single turn
       // at speech_final so a sentence is not fragmented across transcript rows.
-      if (msg.speech_final) {
+      if (msg.speech_final || msg.from_finalize) {
         const full = ((this._committed || '') + ' ' + text).trim();
         this._committed = '';
         if (full && !looksLikeHallucination(full)) this.onTranscript(full);
@@ -337,6 +350,12 @@ class DeepgramStreamingSTT {
   sendAudio(pcmBuffer) {
     if (this.ws && this.ws.readyState === 1) {
       this.ws.send(Buffer.from(pcmBuffer));
+    }
+  }
+
+  finishAudio() {
+    if (this.ws && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify({ type: 'Finalize' }));
     }
   }
 

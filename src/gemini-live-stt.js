@@ -90,8 +90,15 @@ class GeminiLiveSTT {
     this._pending.push(chunk);
     this._pendingBytes += chunk.length;
     while (this._pendingBytes > MAX_PENDING_BYTES && this._pending.length) {
-      this._pendingBytes -= this._pending.shift().length;
+      this._pendingBytes -= this._pending.shift()?.length || 0;
     }
+  }
+
+  finishAudio() {
+    if (this._closed) return;
+    const session = this._active;
+    if (session && session.ready && this._send(session, { realtimeInput: { audioStreamEnd: true } })) return;
+    if (this._pending.at(-1)) this._pending.push(null);
   }
 
   // True while words have been heard that are not in a finished segment yet.
@@ -223,7 +230,10 @@ class GeminiLiveSTT {
     const pending = this._pending;
     this._pending = [];
     this._pendingBytes = 0;
-    for (const chunk of pending) this._sendAudio(session, chunk);
+    for (const chunk of pending) {
+      if (chunk) this._sendAudio(session, chunk);
+      else this._send(session, { realtimeInput: { audioStreamEnd: true } });
+    }
     this.onStatusChange('connected');
   }
 

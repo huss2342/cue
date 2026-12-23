@@ -64,7 +64,7 @@ test('capture startup remains cancellable while browser media promises are pendi
     rendererSource.indexOf('async function startSystemAudio()'),
     rendererSource.indexOf('function stopSystemAudio()'),
   );
-  const supportCheck = systemStart.indexOf("typeof navigator.mediaDevices.getDisplayMedia !== 'function'");
+  const supportCheck = systemStart.indexOf("typeof navigator.mediaDevices?.getDisplayMedia !== 'function'");
   const startingFlag = systemStart.indexOf('sysStarting = true');
   assert.ok(supportCheck >= 0 && startingFlag > supportCheck, 'capability check must run before sysStarting is set');
 });

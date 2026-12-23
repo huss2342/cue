@@ -45,6 +45,16 @@ test('flushes a final active utterance when capture stops', () => {
   assert.ok(utterances[0].length >= FRAME_BYTES * 8);
 });
 
+test('flush and stop discard an unconfirmed sound even with enough lead-in', () => {
+  const utterances = [];
+  const segmenter = new UtteranceSegmenter({ channel: 'you', onUtterance: (_channel, pcm) => utterances.push(pcm) });
+  pushFrames(segmenter, 0, 12);
+  pushFrames(segmenter, 2200, 1);
+  segmenter.flush();
+  segmenter.stop();
+  assert.deepEqual(utterances, []);
+});
+
 test('splits long speech into bounded segments with overlap', () => {
   const utterances = [];
   const segmenter = new UtteranceSegmenter({

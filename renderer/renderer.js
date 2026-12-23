@@ -738,14 +738,21 @@
   });
 
   // ---- always-on listening ----
-  // cue listens to the microphone and the PC's audio from launch; there is no Listen
-  // button. main.js runs this as a user gesture (getDisplayMedia loopback needs one),
-  // at startup and whenever the PC-audio source has dropped.
+  // Main runs this with a fresh user gesture for each display-capture request.
   window.cueStartListening = async () => {
-    try { await cue.captureEnsure(); } catch (_) { /* reported by main */ }
-    try { await startSystemAudio(); } catch (_) { /* handled inside startSystemAudio */ }
-    if (captureActive) startMic();
+    await startSystemAudio();
   };
+  async function ensureListening() {
+    try {
+      captureActive = await cue.captureEnsure();
+      if (!captureActive) return false;
+      void startMic();
+      return true;
+    } catch (error) {
+      cue.log('could not start listening: ' + error.message);
+      return false;
+    }
+  }
 
   // ---- microphone picker (top bar) ----
   // Lists every connected mic plus the Windows default. The choice is saved and applied
@@ -850,11 +857,11 @@
       nextMicTryAt = now + MIC_RETRY_MS;
       void startMic();
     }
-    if (sysStream && now - lastPcmAt.system > SOURCE_STALE_MS) {
-      cue.log('PC audio delivered nothing for 5 s; restarting it');
+    if ((sysStream || systemCapture?.native) && now - lastPcmAt.system > (systemHasPcm ? SOURCE_STALE_MS : SYSTEM_FIRST_PCM_MS)) {
       stopSystemAudio();
+      setSystemAudioIssue('The audio track stopped delivering samples. Check your output device and retry.');
     }
-    if (!sysStream && !sysStarting) cue.startListening(); // main throttles retries
+    if (isWindows && !systemCapture && !sysStarting) cue.startListening(); // main throttles retries
   }
   setInterval(listeningWatchdog, 2500);
 
@@ -868,6 +875,45 @@
     mic: { el: liveStrip.querySelector('.live-src[data-src="mic"]'), name: 'Mic' },
     system: { el: liveStrip.querySelector('.live-src[data-src="system"]'), name: 'PC audio' },
   };
+  const systemDetails = $('#pc-audio-details');
+  const systemStatus = $('#pc-audio-status');
+  const systemOutput = $('#pc-audio-output');
+  const systemRetry = $('#pc-audio-retry');
+  const soundSettings = $('#pc-audio-settings');
+  soundSettings.hidden = !isWindows;
+  systemRetry.hidden = !isWindows && !isMac;
+  liveSources.system.el.addEventListener('click', () => {
+    systemDetails.hidden = !systemDetails.hidden;
+    liveSources.system.el.setAttribute('aria-expanded', String(!systemDetails.hidden));
+    if (!systemDetails.hidden) {
+      paintLiveSources();
+      void refreshSystemOutput();
+    }
+  });
+  systemRetry.addEventListener('click', async () => {
+    if (!captureActive && !await ensureListening()) {
+      setSystemAudioIssue('Listening could not start. Check the transcription provider in Settings → Audio, then retry.');
+      return;
+    }
+    if (sysStarting) return;
+    stopSystemAudio();
+    cue.startListening(true);
+  });
+  soundSettings.addEventListener('click', async () => {
+    try { await cue.openSoundSettings(); } catch (_) { showStatus('Open Windows Settings → System → Sound.'); }
+  });
+
+  async function refreshSystemOutput() {
+    if (!isWindows) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const output = devices.find((device) => device.kind === 'audiooutput' && device.deviceId === 'default');
+      systemOutput.hidden = !output?.label;
+      setText(systemOutput, output?.label ? 'Windows output: ' + cleanDeviceLabel(output.label) : '');
+    } catch (_) {
+      systemOutput.hidden = true;
+    }
+  }
   const lastLoudAt = { mic: 0, system: 0 };
   const LIVE_LOUD_RMS = 300; // 16-bit RMS: above room noise, below normal speech
   const LIVE_SOURCE_FRESH_MS = 3000;
@@ -889,19 +935,32 @@
 
   function paintLiveSources() {
     const now = Date.now();
-    const streams = { mic: micStream, system: sysStream };
+    const streams = { mic: micStream, system: sysStream || systemCapture?.native };
     let anyOn = false;
     for (const source of ['mic', 'system']) {
       const { el, name } = liveSources[source];
-      const on = captureActive && !!streams[source] && now - lastPcmAt[source] < LIVE_SOURCE_FRESH_MS;
+      const on = captureActive && !!streams[source] && (source !== 'system' || systemHasPcm) &&
+        now - lastPcmAt[source] < LIVE_SOURCE_FRESH_MS;
       anyOn = anyOn || on;
       el.classList.toggle('on', on);
       el.classList.toggle('hearing', on && now - lastLoudAt[source] < 350);
       el.classList.toggle('missing', captureActive && !on);
-      setText(el.querySelector('.src-label'), on ? name : name + ' off');
+      const connecting = source === 'system' && captureActive && sysStarting && !systemAudioIssue;
+      setText(el.querySelector('.src-label'), on ? name : connecting ? name + ' connecting…' : name + ' off');
     }
     liveStrip.classList.toggle('off', !anyOn);
     setText(liveTitle, !captureActive ? 'Not listening' : anyOn ? 'Listening' : 'Connecting…');
+    const systemReceiving = captureActive && streams.system && systemHasPcm && now - lastPcmAt.system < LIVE_SOURCE_FRESH_MS;
+    const diagnosis = systemReceiving
+      ? (lastLoudAt.system
+        ? 'PC audio is connected. The green dot pulses when Cue hears sound.'
+        : 'PC audio is connected and quiet. Play a sound to test it. The green dot should pulse.')
+      : systemAudioIssue || (sysStarting
+        ? (isMac ? 'Choose a screen and allow system audio in the system picker.' : 'Connecting to the Windows output device…')
+        : !isWindows && !isMac ? 'System audio capture is unavailable on this platform.'
+          : captureActive ? 'Waiting for audio samples. Play a sound to test the connection.' : 'Listening is inactive.');
+    setText(systemStatus, diagnosis);
+    systemRetry.disabled = sysStarting;
   }
   setInterval(paintLiveSources, 150);
 
@@ -977,7 +1036,11 @@
         cue.log('audio devices changed; reconnecting mic and PC audio to the current defaults');
         void renderMicPicker();
         stopMic();
-        stopSystemAudio();
+        if (isWindows && !sysStarting) {
+          stopSystemAudio();
+          void refreshSystemOutput();
+          cue.startListening(true);
+        }
         nextMicTryAt = 0;
         listeningWatchdog();
       }, 1500);
@@ -1079,7 +1142,7 @@
       const micConstraints = {
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: true,
+        autoGainControl: false,
         channelCount: 1,
         sampleRate: 16000
       };
@@ -1203,104 +1266,148 @@
   }
 
   // ---- capture: system/meeting audio (getDisplayMedia loopback, in cue's process) ----
-  let sysStream = null, sysCtx = null, sysWorklet = null, sysStarting = false;
-  let systemAudioErrorShown = false;
-  async function startSystemAudio() {
-    // Called from window.cueStartListening, which main runs as a user gesture (getDisplayMedia
-    // needs one), at launch and when the watchdog finds the PC-audio source gone. getDisplayMedia is async, so `if (sysStream) return` alone loses the
-    // race and can open a second loopback stream that is then orphaned.
-    if (sysStream || sysStarting) return;
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-      cue.log('system audio unavailable: getDisplayMedia not supported');
-      showStatus('Meeting audio capture is not available on this device build.');
+  let sysStream = null, sysStarting = false, systemHasPcm = false;
+  let systemCapture = null;
+  let systemAudioIssue = '';
+  const SYSTEM_FIRST_PCM_MS = 15000; // the Windows helper compiles before its first sample
+
+  function setSystemAudioIssue(message) {
+    if (message !== systemAudioIssue) cue.log('PC audio: ' + message);
+    systemAudioIssue = message;
+    paintLiveSources();
+  }
+
+  function noteSystemPcm() {
+    lastPcmAt.system = Date.now();
+    if (!systemHasPcm) {
+      systemHasPcm = true;
+      systemAudioIssue = '';
+    }
+  }
+
+  function reportSystemAudio(pcm) {
+    noteSystemPcm();
+    noteLevel('system', pcm);
+    cue.systemPcm(pcm);
+  }
+
+  function windowsLoopbackFailed(message) {
+    stopSystemAudio();
+    setSystemAudioIssue(`${message} Check the default output in Sound Settings. If it still fails, select Stereo under More sound settings → Playback → Configure, then retry.`);
+  }
+
+  cue.on('audio:loopback', ({ rms, error }) => {
+    if (!captureActive || !systemCapture?.native) return;
+    if (error) {
+      windowsLoopbackFailed(error);
       return;
     }
+    noteSystemPcm();
+    if (rms > LIVE_LOUD_RMS) lastLoudAt.system = Date.now();
+  });
+
+  async function startSystemAudio() {
+    if (!captureActive || systemCapture || sysStarting) return;
+    if (!isWindows && (!isMac || typeof navigator.mediaDevices?.getDisplayMedia !== 'function')) {
+      setSystemAudioIssue('System audio capture is unavailable on this platform.');
+      return;
+    }
+    const attempt = { stream: null, context: null, processor: null };
+    systemCapture = attempt;
     sysStarting = true;
+    // Windows uses a passive WASAPI loopback helper: it handles 5.1/7.1 outputs, which
+    // Chromium's loopback cannot open, and never changes what you hear.
+    if (isWindows) {
+      attempt.native = true;
+      lastPcmAt.system = Date.now();
+      try {
+        if (!await cue.startWindowsLoopback() && systemCapture === attempt) stopSystemAudio();
+      } catch (error) {
+        if (systemCapture === attempt) windowsLoopbackFailed(error.message);
+      }
+      if (systemCapture === attempt) sysStarting = false;
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      if (systemCapture !== attempt || !captureActive) {
+        stopMediaStream(stream);
+        return;
+      }
+      attempt.stream = stream;
 
       // The macOS native picker may couple system audio to the selected display
       // capture session, so keep its video track alive (but never render it).
       if (!isMac) stream.getVideoTracks().forEach((track) => track.stop());
       const tracks = stream.getAudioTracks().filter((track) => track.readyState === 'live');
       if (!tracks.length) {
-        cue.log('system audio: no live loopback track on this platform');
-        stream.getTracks().forEach((t) => t.stop());
-        showStatus(cue.platform === 'win32'
-          ? 'No system-audio loopback track detected. Make sure "Share audio" is checked in the screen share dialog, and that your audio device is not in exclusive mode.'
-          : 'Meeting audio was not available. On macOS 15 or newer, choose a screen in the system picker and allow system audio. Your microphone still works.');
+        stopSystemAudio();
+        setSystemAudioIssue('No live system audio track. On macOS 15 or newer, retry, choose a screen, and allow system audio.');
         return;
       }
       for (const track of tracks) {
         track.addEventListener('ended', () => {
-          if (sysStream === stream) {
-            cue.log('PC audio track ended; the watchdog will reconnect it');
-            stopSystemAudio();
-          }
+          if (systemCapture !== attempt) return;
+          stopSystemAudio();
+          setSystemAudioIssue('The PC audio track ended. Check the output device, then retry.');
         }, { once: true });
       }
-      sysStream = stream;
-      systemAudioErrorShown = false;
-      sysCtx = new AudioContext({ sampleRate: 16000 });
-      if (sysCtx.state === 'suspended') sysCtx.resume().catch(() => {});
-      lastPcmAt.system = Date.now();
 
-      // Use AudioWorklet for system audio too
+      const context = new AudioContext({ sampleRate: 16000 });
+      attempt.context = context;
+      const source = context.createMediaStreamSource(new MediaStream(tracks));
+      // Downmix the output before capture so speech on either stereo channel is heard.
+      const sink = context.createGain();
+      sink.gain.value = 0;
       try {
-        await sysCtx.audioWorklet.addModule('audio-worklet-processor.js');
-        const source = sysCtx.createMediaStreamSource(new MediaStream(tracks));
-        sysWorklet = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
-        sysWorklet.port.onmessage = (e) => {
-          lastPcmAt.system = Date.now();
-          noteLevel('system', e.data);
-          cue.systemPcm(e.data);
+        await context.audioWorklet.addModule('audio-worklet-processor.js');
+        if (systemCapture !== attempt) return;
+        const processor = new AudioWorkletNode(context, 'cue-audio-processor', {
+          channelCount: 1, channelCountMode: 'explicit'
+        });
+        attempt.processor = processor;
+        processor.port.onmessage = (e) => {
+          if (systemCapture === attempt) reportSystemAudio(e.data);
         };
-        source.connect(sysWorklet);
-        cue.log('system audio: AudioWorklet capturing loopback');
+        source.connect(processor).connect(sink).connect(context.destination);
       } catch (workletErr) {
-        // Fallback to ScriptProcessor
+        if (systemCapture !== attempt) return;
+        disconnectAudioProcessor(attempt.processor);
         cue.log('system audio AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
-        const sysNode = sysCtx.createMediaStreamSource(new MediaStream(tracks));
-        const sysProc = sysCtx.createScriptProcessor(2048, 1, 1);
-        const sink = sysCtx.createGain(); sink.gain.value = 0;
-        sysNode.connect(sysProc); sysProc.connect(sink); sink.connect(sysCtx.destination);
-        sysProc.onaudioprocess = (e) => {
-          lastPcmAt.system = Date.now();
+        const proc = context.createScriptProcessor(2048, 1, 1);
+        attempt.processor = { _legacy: true, proc, node: source, sink };
+        source.connect(proc).connect(sink).connect(context.destination);
+        proc.onaudioprocess = (e) => {
+          if (systemCapture !== attempt) return;
           const f = e.inputBuffer.getChannelData(0);
           const out = new Int16Array(f.length);
           for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
-          noteLevel('system', out.buffer);
-          cue.systemPcm(out.buffer);
+          reportSystemAudio(out.buffer);
         };
-        sysWorklet = { _legacy: true, proc: sysProc, node: sysNode, sink };
       }
+      if (context.state === 'suspended') await context.resume();
+      if (systemCapture !== attempt) return;
+      lastPcmAt.system = Date.now();
+      sysStream = stream;
     } catch (err) {
-      const message = err && err.message ? err.message : String(err);
-      cue.log('system audio error: ' + (err && err.name ? err.name + ': ' : '') + message);
-      // The watchdog retries every few seconds; say what is wrong once, not on every retry.
-      if (!systemAudioErrorShown) {
-        systemAudioErrorShown = true;
-        const deviceFailed = err && err.name === 'NotReadableError';
-        showStatus(deviceFailed && isWindows
-          ? 'cue can’t capture your PC’s audio from the current output device. This happens when it is set to 5.1 or 7.1 surround: set it to Stereo (Control Panel → Sound → your device → Configure → Stereo). Your mic still works; cue keeps retrying.'
-          : 'cue couldn’t start capturing your PC’s audio. Your mic still works; cue keeps retrying.');
-      }
+      if (systemCapture !== attempt) return;
+      stopSystemAudio();
+      setSystemAudioIssue(`${err.name}: ${err.message} Retry, choose a screen, and allow system audio. Check macOS Screen & System Audio Recording permissions if the picker fails.`);
     } finally {
-      sysStarting = false;
+      if (systemCapture === attempt) sysStarting = false;
     }
   }
   function stopSystemAudio() {
-    if (sysWorklet) {
-      if (sysWorklet._legacy) {
-        sysWorklet.proc.disconnect(); sysWorklet.proc.onaudioprocess = null;
-        sysWorklet.node.disconnect(); sysWorklet.sink.disconnect();
-      } else {
-        sysWorklet.disconnect();
-      }
-      sysWorklet = null;
-    }
-    if (sysCtx) { sysCtx.close(); sysCtx = null; }
-    if (sysStream) { sysStream.getTracks().forEach((t) => t.stop()); sysStream = null; }
+    const attempt = systemCapture;
+    systemCapture = null;
+    sysStream = null;
+    sysStarting = false;
+    systemHasPcm = false;
+    lastLoudAt.system = 0;
+    if (attempt?.native) cue.stopWindowsLoopback();
+    disconnectAudioProcessor(attempt?.processor);
+    closeAudioContext(attempt?.context);
+    stopMediaStream(attempt?.stream);
   }
 
   // ---- STT / VAD status helpers ------------------------------------------
@@ -1476,9 +1583,6 @@
     if (historyBtn) {
       historyBtn.classList.toggle('listening', active);
     }
-    // startSystemAudio() is called directly from the stop-button click handler
-    // so that the getDisplayMedia request has a fresh user gesture.
-    // Here we only start the mic (no gesture required) and stop everything on deactivate.
     if (active) {
       startMic();
       // Don't auto-open sidebar — user can toggle it manually
@@ -2677,7 +2781,7 @@
     captureActive = !!st.active;
     $('#live-dot').classList.toggle('off', !st.active);
     // Always-on listening: main starts mic + PC audio as a user gesture.
-    cue.startListening();
+    if (await ensureListening()) cue.startListening();
     if (!settings.onboarded) showOnboard();
   })();
 })();

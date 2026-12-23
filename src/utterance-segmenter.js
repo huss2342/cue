@@ -85,7 +85,7 @@ class UtteranceSegmenter {
   }
 
   stop() {
-    if (this.collecting) {
+    if (this.collecting && this.vad.speechFrameCount >= this.vad.minSpeechFrames) {
       this._takePendingFrameBytes();
       this._finalizeUtterance();
     }
@@ -98,7 +98,7 @@ class UtteranceSegmenter {
    * speaker keeps talking. Collection continues with the next chunk.
    */
   flush() {
-    if (!this.collecting) return;
+    if (!this.collecting || this.vad.speechFrameCount < this.vad.minSpeechFrames) return;
     this._takePendingFrameBytes();
     if (this.utteranceBytes < this.minimumBytes) return;
     this._emit(Buffer.concat(this.utteranceChunks, this.utteranceBytes));
@@ -130,6 +130,7 @@ class UtteranceSegmenter {
     this.utteranceChunks = [];
     this.utteranceBytes = 0;
     this.ringBuffer.clear();
+    this.onSpeechState(this.channel, false);
   }
 
   _beginUtterance() {

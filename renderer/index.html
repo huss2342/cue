@@ -67,8 +67,16 @@
                 <span class="live-title">Not listening</span>
                 <span class="live-sources">
                   <span class="live-src" data-src="mic"><span class="lvl" aria-hidden="true"></span><span class="src-label">Mic</span></span>
-                  <span class="live-src" data-src="system"><span class="lvl" aria-hidden="true"></span><span class="src-label">PC audio</span></span>
+                  <button type="button" class="live-src" data-src="system" aria-expanded="false" aria-controls="pc-audio-details"><span class="lvl" aria-hidden="true"></span><span class="src-label">PC audio</span></button>
                 </span>
+              </div>
+              <div id="pc-audio-details" class="pc-audio-details" hidden>
+                <p id="pc-audio-status" role="status"></p>
+                <p id="pc-audio-output" hidden></p>
+                <div class="pc-audio-actions">
+                  <button id="pc-audio-retry" type="button">Retry PC audio</button>
+                  <button id="pc-audio-settings" type="button" hidden>Sound Settings</button>
+                </div>
               </div>
               <div id="live-lines" class="live-lines" aria-live="off">
                 <div class="live-empty">Words appear here as soon as they are heard.</div>

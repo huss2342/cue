@@ -15,13 +15,14 @@ const EXPANDED_MIN_HEIGHT = 480;
 const { MODES } = require('./src/prompts');
 const { rms16 } = require('./src/wav');
 const { createStreamingSTT } = require('./src/stt-streaming');
-const { AdaptiveVAD, AudioRingBuffer } = require('./src/vad');
+const { StreamingAudioGate } = require('./src/streaming-audio-gate');
 const { buildInterviewContext, detectCategory } = require('./src/interview-context');
 const { startAppLink, stopAppLink, recordEvent, appLinkConsentState, revokeAppLinkCaller } = require('./src/applink');
 const { DEFAULTS: DEFAULT_SHORTCUTS, resolveShortcuts, findConflicts, isValid: isValidShortcut } = require('./src/shortcuts');
 const { toRendererSettings, sanitizeRendererSettingsPatch } = require('./src/settings-view');
 const { providerErrorDiagnostic, safeErrorMessage } = require('./src/error-safety');
 const { calculateWindowGestureBounds } = require('./src/window-gesture');
+const { startWindowsLoopback } = require('./src/windows-loopback');
 
 const MAIN_RENDERER_PATH = path.join(__dirname, 'renderer', 'index.html');
 const PERMISSIONS_RENDERER_PATH = path.join(__dirname, 'renderer', 'permissions.html');
@@ -89,30 +90,29 @@ let localWhisperTranscriber = null;
 let activeWhisperModelId = null;
 let desiredCaptureState = false;
 let captureTransition = Promise.resolve(false);
+let stopNativeLoopback = null;
+
+function stopWindowsSystemAudio() {
+  stopNativeLoopback?.();
+  stopNativeLoopback = null;
+}
 
 // -------- streaming STT state --------
 let streamingSTT = { you: null, them: null }; // streaming STT instances per channel
 let streamingMode = false; // true when using WebSocket streaming STT
-const vad = {
-  you: new AdaptiveVAD({
+const audioGates = {
+  you: new StreamingAudioGate({
     onsetThreshold: 220,
     offsetThreshold: 130,
     silenceFrames: 18,       // ~540ms silence before end
-    onSpeechStart: () => send('vad:state', { channel: 'you', speaking: true }),
-    onSpeechEnd: (dur) => send('vad:state', { channel: 'you', speaking: false, durationMs: dur })
+    onVADState: (state) => send('vad:state', { channel: 'you', speaking: state === 'speech' })
   }),
-  them: new AdaptiveVAD({
+  them: new StreamingAudioGate({
     onsetThreshold: 200,
     offsetThreshold: 120,
     silenceFrames: 20,       // ~600ms for remote audio (more forgiving)
-    onSpeechStart: () => send('vad:state', { channel: 'them', speaking: true }),
-    onSpeechEnd: (dur) => send('vad:state', { channel: 'them', speaking: false, durationMs: dur })
+    onVADState: (state) => send('vad:state', { channel: 'them', speaking: state === 'speech' })
   })
-};
-// Pre-speech ring buffers (300ms) so we never clip the start of a word
-const ringBuffers = {
-  you: new AudioRingBuffer(300, 16000),
-  them: new AudioRingBuffer(300, 16000)
 };
 
 function pushTranscript(turn) {
@@ -402,10 +402,12 @@ function createWindow() {
     }
   });
   win.webContents.on('render-process-gone', (_e, d) => {
+    stopWindowsSystemAudio();
     console.log('[cue] renderer gone', JSON.stringify(d));
     recordEvent({ level: 'fatal', event: 'renderer_gone', code: d && d.reason, msg: 'renderer process ended: ' + JSON.stringify(d), frame: 'BrowserWindow' });
   });
   win.on('closed', () => {
+    stopWindowsSystemAudio();
     clearTimeout(rendererCloseTimer);
     rendererCloseTimer = null;
     rendererClosePending = false;
@@ -588,6 +590,7 @@ function initStreamingSTT() {
   streamingMode = false;
 
   ['you', 'them'].forEach((channel) => {
+    audioGates[channel].reset();
     const sttInstance = createStreamingSTT(settings, channel, {
       onTranscript: (ch, text) => {
         const turn = { channel: ch, text, ts: Date.now() };
@@ -670,23 +673,17 @@ function stopStreamingSTT() {
 // -------- audio routing (streaming or batch) --------
 function routeAudio(channel, pcmBuffer) {
   const buf = Buffer.from(pcmBuffer);
+  if (buf.length % 2 !== 0) return;
 
   if (localWhisperTranscriber) {
     localWhisperTranscriber.push(channel, buf);
     return;
   }
 
-  // Always run through VAD for speech state detection
-  vad[channel].processChunk(buf);
-
-  // Keep pre-speech buffer
-  ringBuffers[channel].write(buf);
-
   if (streamingMode && streamingSTT[channel]) {
-    // Streaming mode: send raw PCM directly to the WebSocket
-    streamingSTT[channel].sendAudio(pcmBuffer);
+    audioGates[channel].push(buf, streamingSTT[channel]);
   } else {
-    // Batch mode: cut at natural pauses and transcribe one utterance at a time
+    audioGates[channel].vad.processChunk(buf);
     if (batchTranscriber) batchTranscriber.push(channel, buf);
   }
 }
@@ -735,11 +732,11 @@ async function setCapturing(active) {
   }
 
   state.capturing = false;
+  stopWindowsSystemAudio();
   cancelStreamingRetry();
   stopBatchTranscriber();
   stopStreamingSTT();
-  vad.you.reset(); vad.them.reset();
-  ringBuffers.you.clear(); ringBuffers.them.clear();
+  audioGates.you.reset(); audioGates.them.reset();
   const stoppingLocalTranscriber = localWhisperTranscriber;
   localWhisperTranscriber = null;
   send('capture:state', { active: false, streaming: false, mode: stoppingLocalTranscriber ? 'local' : 'off' });
@@ -915,18 +912,46 @@ ipcMain.handle('capture:ensure', (event) => {
 // start and restart it with no click. Throttled so a failing device cannot spin.
 const SYSTEM_AUDIO_RETRY_MS = 8000;
 let lastSystemAudioRequestAt = 0;
-function startListeningInRenderer() {
+function startListeningInRenderer(immediate) {
   if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
   const now = Date.now();
-  if (now - lastSystemAudioRequestAt < SYSTEM_AUDIO_RETRY_MS) return;
+  if (!immediate && now - lastSystemAudioRequestAt < SYSTEM_AUDIO_RETRY_MS) return;
   lastSystemAudioRequestAt = now;
   win.webContents
     .executeJavaScript('window.cueStartListening && window.cueStartListening()', true)
     .catch((error) => console.log('[cue] start listening failed', error && error.message));
 }
-ipcMain.on('capture:start-listening', (event) => {
+ipcMain.on('capture:start-listening', (event, immediate) => {
   if (!isTrustedMainSender(event)) return;
-  startListeningInRenderer();
+  startListeningInRenderer(immediate === true);
+});
+ipcMain.handle('audio:open-sound-settings', async (event) => {
+  requireMainSender(event);
+  if (!isWindows) return false;
+  await shell.openExternal('ms-settings:sound');
+  return true;
+});
+ipcMain.handle('audio:loopback-start', (event) => {
+  requireMainSender(event);
+  if (!isWindows || !state.capturing) return false;
+  stopWindowsSystemAudio();
+  const stop = startWindowsLoopback({
+    onPcm: (pcm) => {
+      if (stopNativeLoopback !== stop || !state.capturing) return;
+      send('audio:loopback', { rms: rms16(pcm) });
+      routeAudio('them', pcm);
+    },
+    onError: (message) => {
+      if (stopNativeLoopback !== stop) return;
+      stopNativeLoopback = null;
+      send('audio:loopback', { error: message });
+    }
+  });
+  stopNativeLoopback = stop;
+  return true;
+});
+ipcMain.on('audio:loopback-stop', (event) => {
+  if (isTrustedMainSender(event)) stopWindowsSystemAudio();
 });
 ipcMain.handle('whisper:models', (event) => {
   requireMainSender(event);
@@ -1381,6 +1406,7 @@ app.on('will-quit', () => {
   chatWheel.stop();
   desiredCaptureState = false;
   state.capturing = false;
+  stopWindowsSystemAudio();
   cancelStreamingRetry();
   stopBatchTranscriber();
   stopStreamingSTT();

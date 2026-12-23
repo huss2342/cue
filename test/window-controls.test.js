@@ -107,7 +107,7 @@ test('a live strip above the input box shows what each source hears, word by wor
   assert.match(html, /data-src="mic"[\s\S]*data-src="system"/);
   assert.match(renderer, /function noteLevel\(source, buffer\)/);
   assert.equal((renderer.match(/noteLevel\('mic'/g) || []).length, 2);
-  assert.equal((renderer.match(/noteLevel\('system'/g) || []).length, 2);
+  assert.match(renderer, /function reportSystemAudio\(pcm\)[\s\S]*noteLevel\('system', pcm\)/);
   assert.match(renderer, /setInterval\(paintLiveSources, 150\)/);
   const interim = renderer.slice(renderer.indexOf("cue.on('stt:interim'"), renderer.indexOf("cue.on('stt:final'"));
   assert.match(interim, /showLiveInterim\(channel, text \|\| ''\)/);
@@ -117,6 +117,13 @@ test('a live strip above the input box shows what each source hears, word by wor
   assert.doesNotMatch(renderer, /autoFillInputFromSTT|showInterimInInput|getOrCreateInterimEl/);
   assert.match(styles, /#input \{ font-size: 14px; max-height: 66px; \}/);
   assert.match(renderer, /Math\.min\(input\.scrollHeight, 66\)/);
+});
+
+test('PC audio status exposes diagnostics, retry, and Windows sound settings', () => {
+  assert.match(html, /<button[^>]*data-src="system"[^>]*aria-controls="pc-audio-details"/);
+  assert.match(html, /id="pc-audio-status" role="status"/);
+  assert.match(renderer, /systemRetry\.addEventListener\('click',[\s\S]*cue\.startListening\(true\)/);
+  assert.match(renderer, /soundSettings\.addEventListener\('click',[\s\S]*cue\.openSoundSettings\(\)/);
 });
 
 test('a new answer opens at its top and streaming text does not pull the view down', () => {
